@@ -231,7 +231,9 @@ class delay(simulation):
         bit_row = self.get_address_row_number(probe_address)
         if OPTS.top_process == "memchar":
             cell_name = self.cell_name.format(bit_row, bit_col)
-            storage_names = ("Q", "Q_bar")
+            # No bitcell instance in the stand-alone characterizer: take the names
+            # the technology declares (defaults to Q and Q_bar)
+            storage_names = tech.cell_properties.bitcell_1port.storage_nets
         else:
             (cell_name, cell_inst) = self.sram.get_cell_name(self.sram.name, bit_row, bit_col)
             storage_names = cell_inst.mod.get_storage_net_names()

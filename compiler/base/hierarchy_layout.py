@@ -854,11 +854,12 @@ class layout():
         return layer_list
 
 
-    def route_vertical_pins(self, name, insts=None, layer=None, xside="cx", yside="cy", full_width=True):
+    def route_vertical_pins(self, name, insts=None, layer=None, xside="cx", yside="cy", full_width=True, directions=None):
         """
         Route together all of the pins of a given name that vertically align.
         Uses local_insts if insts not specified.
         Uses center of pin by default, or right or left if specified.
+        directions is passed to the via stacks (default: preferred directions).
         TODO: Add equally spaced option for IR drop min, right now just 2
         """
 
@@ -890,6 +891,24 @@ class layout():
 
             last_via = None
             pin_layer = None
+            placed_ys = []
+
+            # IHP: two tall m2 min-area landings just over a pad height apart on
+            # the same strap leave a notch between them (M2.b); those get square pads.
+            square_ys = set()
+            if OPTS.tech_name == "ihp":
+                m2_min_area = drc("minarea_m2")
+                m2_min_width = drc("minwidth_m2")
+                m2_space = drc("m2_minspace")
+                if m2_min_area > 0:
+                    tall_h = ceil(max(m2_min_area / m2_min_width, m2_min_width))
+                    ys = sorted({round_to_grid(getattr(p, yside)()) for _, p in v})
+                    for i, yi in enumerate(ys):
+                        for yj in (ys[i - 1] if i > 0 else None,
+                                   ys[i + 1] if i + 1 < len(ys) else None):
+                            if yj is not None and tall_h < abs(yi - yj) < tall_h + m2_space:
+                                square_ys.add(yi)
+
             for inst,pin in v:
                 if layer:
                     pin_layer = layer
@@ -898,9 +917,20 @@ class layout():
 
                 y = getattr(pin, yside)()
 
+                # IHP: with an off-grid cell height, two abutting rows' pins on
+                # their shared rail land one grid apart; two vias there merge into
+                # one 0.195 um cut (Vn.a: exactly 0.19 um). One via is enough.
+                if OPTS.tech_name == "ihp" and last_via is not None:
+                    via_extent = last_via.mod.second_layer_width
+                    if any(abs(y - py) < via_extent for py in placed_ys):
+                        continue
+
                 last_via = self.add_via_stack_center(from_layer=pin.layer,
                                                      to_layer=pin_layer,
-                                                     offset=vector(x, y))
+                                                     offset=vector(x, y),
+                                                     directions=directions,
+                                                     square=(round_to_grid(y) in square_ys))
+                placed_ys.append(y)
 
             if last_via:
                 via_width=last_via.mod.second_layer_width
@@ -1320,10 +1350,16 @@ class layout():
                              size=[1, 1],
                              implant_type=None,
                              well_type=None,
-                             min_area=False):
+                             min_area=False,
+                             square=False):
         """
         Punch a stack of vias from a start layer to a target layer by the center.
         """
+
+        # IHP: snap the centre to the grid. Vias have one exact size (Vn.a: 0.19 um),
+        # and an off-grid centre (a pin in a mirrored row) rounds a cut to 0.195 um.
+        if OPTS.tech_name == "ihp":
+            offset = vector(round_to_grid(offset[0]), round_to_grid(offset[1]))
 
         if from_layer == to_layer:
             # In the case where we have no vias added, make sure that there is at least
@@ -1335,6 +1371,7 @@ class layout():
         intermediate_layers = self.get_metal_layers(from_layer, to_layer)
 
         via = None
+        first_via = None
         cur_layer = from_layer
         while cur_layer != to_layer:
             from_id = tech_layer_indices[cur_layer]
@@ -1355,16 +1392,47 @@ class layout():
                                       directions=directions,
                                       implant_type=implant_type,
                                       well_type=well_type)
+            if first_via is None:
+                first_via = via
 
-            # Only add the enclosure if we are in an intermediate layer
-            # or we are forced to
-            if min_area or cur_layer in intermediate_layers:
+            # Grow intermediate landings, and forced (min_area) ones. IHP: a forced
+            # landing is usually covered by the wire reaching it, and a pad there
+            # notches the neighbouring routing (M1.b/M2.b); grow only isolated ones.
+            grow = cur_layer in intermediate_layers
+            if not grow and min_area:
+                grow = (OPTS.tech_name != "ihp"
+                        or (self.ihp_landing_is_isolated(cur_layer, offset)
+                            and not self.ihp_landing_covered(cur_layer, offset)))
+            if grow:
                 self.add_min_area_rect_center(cur_layer,
                                               offset,
                                               via.mod.first_layer_width,
-                                              via.mod.first_layer_height)
+                                              via.mod.first_layer_height,
+                                              square=square)
 
             cur_layer = curr_stack[next_id]
+
+        # IHP: the loop never grows the terminal to_layer landing, and a stack
+        # dropped as a standalone landing (top-level routing, decoder outputs) is
+        # then below the metal min area (Mn.d). Grow a square pad on it, for
+        # to_layer m3 and up only: on m1/m2 a landing ends a wire that already
+        # meets min area, and a pad there collides with dense routing (M1.b/M2.b).
+        if (OPTS.tech_name == "ihp" and via is not None
+                and tech_layer_indices.get(to_layer, 0) >= tech_layer_indices["m3"]):
+            self.add_min_area_rect_center(to_layer,
+                                          offset,
+                                          via.mod.second_layer_width,
+                                          via.mod.second_layer_height,
+                                          square=True)
+            # The from_layer landing of a stack built in pieces is a bare via
+            # enclosure too; grow it only where it is isolated and uncovered, along
+            # the preferred direction so it stays on its routing track.
+            if (self.ihp_landing_is_isolated(from_layer, offset)
+                    and not self.ihp_landing_covered(from_layer, offset)):
+                self.add_min_area_rect_center(from_layer,
+                                              offset,
+                                              first_via.mod.first_layer_width,
+                                              first_via.mod.first_layer_height)
 
         return via
 
@@ -1429,20 +1497,78 @@ class layout():
 
         return best
 
+    def ihp_landing_covered(self, layer, offset):
+        """
+        IHP: True if a same-layer shape that already meets the metal min area
+        covers `offset`, in this cell or in a child instance (get_blockages sees
+        the hierarchy, unlike the self.objs scan in ihp_landing_is_isolated).
+        A landing there needs no min-area pad.
+        """
+        min_area = drc("minarea_{}".format(layer))
+        if min_area <= 0:
+            return False
+        for poly in self.get_blockages(layer):
+            xs = [p[0] for p in poly]
+            ys = [p[1] for p in poly]
+            lx, rx, by, uy = min(xs), max(xs), min(ys), max(ys)
+            if lx <= offset.x <= rx and by <= offset.y <= uy \
+                    and round_to_grid((rx - lx) * (uy - by)) >= min_area:
+                return True
+        return False
+
+    def ihp_landing_is_isolated(self, layer, offset):
+        """
+        IHP: True if a min-area square on `layer` centred at `offset` stays a min
+        space away from every other same-layer shape in this cell (no Mn.b notch).
+        The small concentric shapes the via stack just drew are ignored.
+        """
+        min_area = drc("minarea_{}".format(layer))
+        if min_area <= 0:
+            return False
+        layer_num = tech_layer[layer][0]
+        half = 0.5 * ceil(sqrt(min_area))
+        reach = half + drc("{0}_to_{0}".format(layer))
+        for obj in self.objs:
+            if getattr(obj, "layerNumber", None) != layer_num:
+                continue
+            # Ignore the small concentric shapes this stack drew at the offset
+            # (its own via enclosures / an already-merged pad).
+            if (obj.lx() <= offset.x <= obj.rx() and obj.by() <= offset.y <= obj.uy()
+                    and (obj.rx() - obj.lx()) <= 2 * half
+                    and (obj.uy() - obj.by()) <= 2 * half):
+                continue
+            dx = max(obj.lx() - offset.x, offset.x - obj.rx(), 0)
+            dy = max(obj.by() - offset.y, offset.y - obj.uy(), 0)
+            if sqrt(dx * dx + dy * dy) < reach:
+                return False
+        return True
+
     def add_min_area_rect_center(self,
                                  layer,
                                  offset,
                                  width=None,
-                                 height=None):
+                                 height=None,
+                                 square=False):
         """
         Add a minimum area retcangle at the given point.
         Either width or height should be fixed.
+        If square is True, grow the rectangle equally in both directions
+        instead of along the preferred routing direction.
         """
         min_area = drc("minarea_{}".format(layer))
         if min_area == 0:
             return
 
-        new_width, new_height = self.compute_min_area_rect_dims(layer, width, height)
+        if square:
+            # A square pad that still encloses the via: compact in both axes, so
+            # it does not grow towards a neighbouring landing on the same strap.
+            min_width = drc("minwidth_{}".format(layer))
+            side = max(min_width, width or 0, height or 0)
+            if round_to_grid(side * side) < min_area:
+                side = ceil(sqrt(min_area))
+            new_width = new_height = side
+        else:
+            new_width, new_height = self.compute_min_area_rect_dims(layer, width, height)
 
         self.add_rect_center(layer=layer,
                              offset=offset,
@@ -1778,9 +1904,9 @@ class layout():
 
         # move horizontal first on layer stack
         mid_pos = vector(out_pos.x, y)
-        self.add_via_stack_center(from_layer=src_pin.layer,
-                                  to_layer=hlayer,
-                                  offset=in_pos)
+        src_via = self.add_via_stack_center(from_layer=src_pin.layer,
+                                            to_layer=hlayer,
+                                            offset=in_pos)
         if on_strap:
             # bus already has an hlayer strap here; a second via2 cut lands 0.125 um from its cut (via2.2 0.20 um)
             self.add_path(hlayer, [in_pos, vector(out_pos.x, in_pos.y)])
@@ -1792,6 +1918,20 @@ class layout():
             return
         jog = [vector(in_pos.x, y)] if y != in_pos.y else []
         self.add_path(hlayer, [in_pos] + jog + [mid_pos])
+        if OPTS.tech_name == "ihp" and jog and src_via is not None:
+            # add_via_stack_center grew a min-area square on the hlayer end of the stack;
+            # a jog shorter than that pad leaves a notch between the pad and the run on
+            # the run's side (M3.b): fill it
+            side = max(src_via.mod.second_layer_width, src_via.mod.second_layer_height)
+            if round_to_grid(side * side) < drc("minarea_{}".format(hlayer)):
+                side = ceil(sqrt(drc("minarea_{}".format(hlayer))))
+            hwidth = getattr(self, hlayer + "_width")
+            if abs(y - in_pos.y) < 0.5 * side + getattr(self, hlayer + "_space") + 0.5 * hwidth:
+                if out_pos.x > in_pos.x:
+                    (lx, rx) = (in_pos.x - 0.5 * hwidth, in_pos.x + 0.5 * side)
+                else:
+                    (lx, rx) = (in_pos.x - 0.5 * side, in_pos.x + 0.5 * hwidth)
+                self.add_rect(hlayer, vector(lx, min(y, in_pos.y)), rx - lx, abs(y - in_pos.y))
         self.add_via_stack_center(from_layer=hlayer,
                                   to_layer=vlayer,
                                   offset=mid_pos)

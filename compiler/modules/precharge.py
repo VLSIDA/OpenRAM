@@ -67,6 +67,7 @@ class precharge(design):
     def create_layout(self):
 
         self.place_ptx()
+        self.merge_pmos_implant()
         self.connect_poly()
         self.route_en()
         self.place_nwell_and_contact()
@@ -145,6 +146,37 @@ class precharge(design):
         upper_pmos2_pos = self.upper_pmos1_pos + overlap_offset
         self.upper_pmos2_inst.place(upper_pmos2_pos)
 
+    def merge_pmos_implant(self):
+        """
+        IHP: one pSD over all three pmos. The lower pmos' pSD and the upper
+        pair's are ~0.20 um apart, under the pSD space (pSD.b). The strip uses
+        ptx's enclosures, so it only fills the gap between them.
+        """
+        if OPTS.tech_name != "ihp":
+            return
+
+        h_enc = drc("psd_enclosure_pactiv_nwell")          # 0.18 (pSD.c)
+        v_enc = drc("psd_enclosure_pfet_gate") + 0.01      # 0.30 (pSD.i) + margin
+
+        # Each ptx places its active lower-left at the instance offset (R0), so
+        # the instance offset is the active LL in precharge coordinates.
+        insts = [self.lower_pmos_inst,
+                 self.upper_pmos1_inst,
+                 self.upper_pmos2_inst]
+        lls = [inst.offset for inst in insts]
+        pw = self.pmos.active_width
+        ph = self.pmos.active_height
+
+        x_min = min(ll.x for ll in lls) - h_enc
+        x_max = max(ll.x for ll in lls) + pw + h_enc
+        y_min = min(ll.y for ll in lls) - v_enc
+        y_max = max(ll.y for ll in lls) + ph + v_enc
+
+        self.add_rect(layer="pimplant",
+                      offset=vector(x_min, y_min),
+                      width=x_max - x_min,
+                      height=y_max - y_min)
+
     def connect_poly(self):
         """
         Connects the upper and lower pmos together
@@ -199,6 +231,15 @@ class precharge(design):
         offset_height = self.upper_pmos1_inst.uy() + \
                         self.active_contact.height + \
                         self.nwell_extend_active
+        # IHP: the tap active must clear the pmos active (Act.b) and the upper
+        # gate poly (Gat.d).
+        if OPTS.tech_name == "ihp":
+            tap_gap = 0.5 * self.active_contact.height + self.nwell_extend_active
+            if tap_gap < self.active_space:
+                offset_height += self.active_space - tap_gap
+            poly_top = self.upper_pmos1_inst.uy() + self.poly_extend_active
+            min_offset_height = poly_top + self.poly_to_active + 0.5 * self.active_contact.height
+            offset_height = max(offset_height, min_offset_height)
         self.well_contact_pos = self.upper_pmos1_inst.get_pin("D").center().scale(1, 0) + \
                                 vector(0, offset_height)
         self.well_contact = self.add_via_center(layers=self.active_stack,
@@ -269,6 +310,9 @@ class precharge(design):
                                       to_layer=self.bitline_layer,
                                       offset=lower_pin.center(),
                                       directions=("V", "V"))
+            # IHP: the bare M1 landing is below the M1 min area (M1.d)
+            if OPTS.tech_name == "ihp":
+                self.add_min_area_rect_center("m1", lower_pin.center(), square=True)
 
         # BR
         for upper_pin in [self.upper_pmos1_inst.get_pin("S"), self.upper_pmos2_inst.get_pin("D")]:
@@ -276,6 +320,8 @@ class precharge(design):
                                       to_layer=self.bitline_layer,
                                       offset=upper_pin.center(),
                                       directions=("V", "V"))
+            if OPTS.tech_name == "ihp":
+                self.add_min_area_rect_center("m1", upper_pin.center(), square=True)
 
     def connect_pmos(self, pmos_pin, bit_xoffset):
         """

@@ -107,6 +107,11 @@ class port_data(design):
         else:
             self.column_mux_array_inst = None
 
+        if self.out_precharge_array:
+            self.create_out_precharge_array()
+        else:
+            self.out_precharge_array_inst = None
+
     def create_layout(self):
         self.compute_instance_offsets()
         self.place_instances()
@@ -243,6 +248,20 @@ class port_data(design):
         else:
             self.column_mux_array = None
 
+        if OPTS.tech_name == "ihp" and self.col_addr_size > 0 and self.port in self.read_ports:
+            # IHP: precharge the column mux outputs (the sense amp inputs) too.
+            # With the NMOS-only mux alone the 8x32 macro reads wrong data
+            # (functional sim: 55 of 200 checks wrong; 0 with this array).
+            # One cell per data bit, at the sense amp's column.
+            self.out_precharge_array = factory.create(module_type="precharge_array",
+                                                      columns=self.word_size,
+                                                      offsets=self.bit_offsets[0:self.num_cols:self.words_per_row],
+                                                      bitcell_bl=self.bl_names[self.port],
+                                                      bitcell_br=self.br_names[self.port],
+                                                      column_offset=self.port - 1)
+        else:
+            self.out_precharge_array = None
+
         if self.port in self.write_ports:
             # RBLs dont get a write driver
             self.write_driver_array = factory.create(module_type="write_driver_array",
@@ -349,6 +368,17 @@ class port_data(design):
 
         self.column_mux_array_inst.place(offset=offset, mirror="MX")
 
+    def create_out_precharge_array(self):
+        """ IHP: precharge of the column mux outputs bl_out/br_out """
+        self.out_precharge_array_inst = self.add_inst(name="out_precharge_array{}".format(self.port),
+                                                      mod=self.out_precharge_array)
+        temp = []
+        for bit in range(self.word_size):
+            temp.append("bl_out_{0}".format(bit))
+            temp.append("br_out_{0}".format(bit))
+        temp.extend(["p_en_bar", "vdd"])
+        self.connect_inst(temp)
+
     def create_sense_amp_array(self):
         """ Creating Sense amp  """
         self.sense_amp_array_inst = self.add_inst(name="sense_amp_array{}".format(self.port),
@@ -446,8 +476,10 @@ class port_data(design):
         vertical_port_order.append(self.sense_amp_array_inst)
         vertical_port_order.append(self.write_driver_array_inst)
         vertical_port_order.append(self.write_mask_and_array_inst)
+        # IHP mux output precharge (None elsewhere): between column mux and sense amp
+        vertical_port_order.insert(2, self.out_precharge_array_inst)
 
-        vertical_port_offsets = 5 * [None]
+        vertical_port_offsets = len(vertical_port_order) * [None]
         self.width = 0
         self.height = 0
         for i, p in enumerate(vertical_port_order):
@@ -458,9 +490,10 @@ class port_data(design):
             vertical_port_offsets[i] = vector(0, self.height)
 
         # Reversed order
-        self.write_mask_and_offset = vertical_port_offsets[4]
-        self.write_driver_offset = vertical_port_offsets[3]
-        self.sense_amp_offset = vertical_port_offsets[2]
+        self.write_mask_and_offset = vertical_port_offsets[5]
+        self.write_driver_offset = vertical_port_offsets[4]
+        self.sense_amp_offset = vertical_port_offsets[3]
+        self.out_precharge_offset = vertical_port_offsets[2]
         self.column_mux_offset = vertical_port_offsets[1]
         self.precharge_offset = vertical_port_offsets[0]
 
@@ -479,6 +512,8 @@ class port_data(design):
             self.place_precharge_array(self.precharge_offset)
         if self.column_mux_offset:
             self.place_column_mux_array(self.column_mux_offset)
+        if self.out_precharge_offset:
+            self.out_precharge_array_inst.place(offset=self.out_precharge_offset, mirror="MX")
 
     def route_sense_amp_out(self, port):
         """ Add pins for the sense amp output """
@@ -571,6 +606,26 @@ class port_data(design):
     def route_sense_amp_to_column_mux_or_precharge_array(self, port):
         """ Routing of BL and BR between sense_amp and column mux or precharge array """
         inst2 = self.sense_amp_array_inst
+
+        if self.out_precharge_array_inst:
+            # IHP: column mux -> mux output precharge -> sense amp. Stay on the
+            # bitline layer (connect_bitlines): a channel route vias onto the
+            # precharge cell's full-width en_bar rail (see the spare-column note below).
+            self.connect_bitlines(inst1=self.column_mux_array_inst,
+                                  inst1_bls_template="{inst}_out_{bit}",
+                                  inst2=self.out_precharge_array_inst,
+                                  num_bits=self.word_size)
+            self.connect_bitlines(inst1=self.out_precharge_array_inst,
+                                  inst2=inst2,
+                                  num_bits=self.word_size)
+            if self.num_spare_cols:
+                off = 1 if self.port == 0 else 0
+                self.connect_bitlines(inst1=self.precharge_array_inst,
+                                      inst2=inst2,
+                                      num_bits=self.num_spare_cols,
+                                      inst1_start_bit=self.num_cols + off,
+                                      inst2_start_bit=self.word_size)
+            return
 
         if self.col_addr_size>0:
             # Sense amp is connected to the col mux
@@ -755,6 +810,22 @@ class port_data(design):
         """ Add the control pins: s_en, p_en_bar, w_en """
         if self.precharge_array_inst:
             self.copy_layout_pin(self.precharge_array_inst, "en_bar", "p_en_bar")
+        if self.out_precharge_array_inst:
+            # Join the mux output precharge's en_bar to p_en_bar inside port_data
+            # (LVS compares port_data on its own, so a join at the bank level is an
+            # open here): M1 stubs from both rail ends to an M2 strap just right of
+            # the arrays. The left side holds the bank's control bus.
+            insts = [self.precharge_array_inst, self.column_mux_array_inst, self.out_precharge_array_inst]
+            x = max(inst.rx() for inst in insts) + self.m2_pitch
+            ends = []
+            for inst in (self.precharge_array_inst, self.out_precharge_array_inst):
+                pin = inst.get_pin("en_bar")
+                end = vector(x, pin.cy())
+                self.add_path(pin.layer, [pin.rc(), end])
+                self.add_via_stack_center(from_layer=pin.layer, to_layer="m2", offset=end)
+                ends.append(end)
+            self.add_path("m2", ends)
+            self.width = max(self.width, x + self.m2_pitch)
         if self.column_mux_array_inst:
             sel_names = ["sel_{}".format(x) for x in range(self.num_col_addr_lines)]
             for pin_name in sel_names:
@@ -876,6 +947,8 @@ class port_data(design):
         """Precharge adds a loop between bitlines, can be excluded to reduce complexity"""
         if self.precharge_array_inst:
             self.graph_inst_exclude.add(self.precharge_array_inst)
+        if self.out_precharge_array_inst:
+            self.graph_inst_exclude.add(self.out_precharge_array_inst)
 
     def graph_exclude_column_mux(self, column_include_num):
         """

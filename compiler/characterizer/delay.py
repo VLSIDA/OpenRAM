@@ -444,7 +444,7 @@ class delay(simulation):
                                 t_rise=self.slew,
                                 t_fall=self.slew)
 
-        self.sf.write(".include {0}".format(temp_meas))
+        self.sf.write(".include {0}".format(self.stim.rel_path(temp_meas)))
         # self.load_all_measure_nets()
         self.write_delay_measures()
         # self.write_simulation_saves()
@@ -503,7 +503,7 @@ class delay(simulation):
         for port in self.all_ports:
             self.stim.gen_constant(sig_name="CLK{0}".format(port), v_val=0)
 
-        self.sf.write(".include {}".format(temp_meas))
+        self.sf.write(".include {}".format(self.stim.rel_path(temp_meas)))
         self.write_power_measures()
 
         # run until the end of the cycle time

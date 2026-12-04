@@ -184,6 +184,12 @@ class router(router_tech):
         for via in self.vias:
             via_core = via.get_core()
             for pin in self.all_pins:
+                # IHP: all_pins keeps the m1 rails (see drop_unreachable_pins). The test
+                # below compares on the pin's layer, so a signal via over an m1 rail was
+                # renamed to that supply (32x256: vdd routed onto a flop's Q landing).
+                if OPTS.tech_name == "ihp" and not (pin.same_lpp(pin.lpp, self.vert_lpp)
+                                                    or pin.same_lpp(pin.lpp, self.horiz_lpp)):
+                    continue
                 pin_core = pin.get_core()
                 via_core.lpp = pin_core.lpp
                 # If the via overlaps a pin, change its name
@@ -288,6 +294,18 @@ class router(router_tech):
 
         new_wires = []
         new_vias = []
+
+        # IHP: the nodes where a wire on the vertical (top, z == 1) layer starts or
+        # ends. A via whose top landing is none of these is a dead end (a bare
+        # landing below min area, Mn.d, that connects nothing) and is dropped below.
+        top_wire_nodes = set()
+        if OPTS.tech_name == "ihp":
+            for i in range(len(nodes) - 1):
+                if nodes[i].get_direction(nodes[i + 1]) != (1, 1) \
+                        and int(nodes[i].center.z) == 1:
+                    top_wire_nodes.add(i)
+                    top_wire_nodes.add(i + 1)
+
         for i in range(0, len(nodes) - 1):
             start = nodes[i].center
             end = nodes[i + 1].center
@@ -297,6 +315,13 @@ class router(router_tech):
             offset = vector(offset.x - self.half_wire,
                             offset.y - self.half_wire)
             if direction == (1, 1): # Via
+                # IHP: skip a dead-end via, unless it lands on a real top-layer pin
+                # (a route from the ring over m3 to an m4 strap needs both vias)
+                if OPTS.tech_name == "ihp":
+                    top_idx = i if int(start.z) == 1 else i + 1
+                    if top_idx not in top_wire_nodes and not self.on_top_pin(start):
+                        debug.info(2, "[supply] skip dead-end top-layer via at ({:.3f},{:.3f})".format(start.x, start.y))
+                        continue
                 offset = vector(start.x, start.y)
                 via = self.design.add_via_center(layers=self.layers,
                                                  offset=offset)
@@ -308,6 +333,21 @@ class router(router_tech):
                                             height=abs(diff.y) + self.track_wire)
                 new_wires.append(wire)
         return new_wires, new_vias
+
+
+    def on_top_pin(self, point):
+        """
+        IHP: True if the point lies in a pin on the vertical (top) routing layer,
+        including the supply ring's rails (new_pins) and the fake pins on them.
+        """
+        ring = [p for pins in getattr(self, "new_pins", {}).values() for p in pins]
+        for pin in list(self.all_pins) + list(self.fake_pins) + ring:
+            if not self.same_lpp(pin.lpp, self.vert_lpp):
+                continue
+            ll, ur = pin.rect
+            if ll.x <= point.x <= ur.x and ll.y <= point.y <= ur.y:
+                return True
+        return False
 
 
     def write_debug_gds(self, gds_name, g=None, source=None, target=None):

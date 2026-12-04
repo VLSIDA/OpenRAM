@@ -64,8 +64,11 @@ class signal_escape_router(router):
             g.create_graph(source, target)
             # Find the shortest path from source to target
             path = g.find_shortest_path()
-            # If no path is found, throw an error
+            # If no path is found, throw an error (or warn-and-skip for IHP)
             if path is None:
+                if OPTS.tech_name == "ihp":
+                    debug.warning("Couldn't route from {} to {}. Skipping pin (DRC may fail).".format(source, target))
+                    continue
                 self.write_debug_gds(gds_name="{}error.gds".format(OPTS.openram_temp), g=g, source=source, target=target)
                 debug.error("Couldn't route from {} to {}.".format(source, target), -1)
             # Create the path shapes on layout

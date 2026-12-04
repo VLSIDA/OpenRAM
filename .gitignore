@@ -30,3 +30,8 @@ skywater-pdk/
 sky130_fd_bd_sram/
 docker/openram-ubuntu.log
 ciel/
+# IHP cell generators: DRC/LVS run directories and testbench scratch
+technology/ihp/cells/*/klayout/drc_*/
+technology/ihp/cells/*/klayout/lvs_*/
+technology/ihp/cells/sim/out/
+technology/ihp/cells/*/klayout/lvs.log

@@ -1,0 +1,18 @@
+sense amp, en->dout delay at +50 mV split (bitline 2k/50f, dout 10 fF), typical:
+  new     156 ps   supply current while enabled   0.0 uA
+  old     298 ps   supply current while enabled  65.8 uA
+sense amp, wrong decisions out of 1000 Monte-Carlo samples (mismatch):
+  new  split   20 mV:   3 / 1000 wrong
+  new  split   30 mV:   1 / 1000 wrong
+  old  split   20 mV:  39 / 1000 wrong
+  old  split   30 mV:  26 / 1000 wrong
+write driver, 128-row bitline (100 fF): stored q after the write, en -> q flip time:
+  new  din=0 -> q=0   299 ps
+  new  din=1 -> q=1   331 ps
+  old  din=0 -> q=1     -   <-- wrong value
+  old  din=1 -> q=0     -   <-- wrong value
+write then read back through the sense amp (dout should equal din):
+  new  din=0 -> dout=0
+  new  din=1 -> dout=1
+  old  din=0 -> dout=1   <-- wrong
+  old  din=1 -> dout=0   <-- wrong

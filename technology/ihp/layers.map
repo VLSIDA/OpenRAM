@@ -1,0 +1,44 @@
+# IHP SG13G2 Layer Map
+# Format: LayerName layernumber datatype
+#
+# Based on IHP-Open-PDK sg13g2.lyp layer definitions
+# Datatype conventions: 0=drawing, 1=label, 2=pin, 3=net, 4=boundary, 25=text
+
+Activ        1   0
+nSD          7   0    # N+ Source/Drain implant (nSD.drawing)
+pSD          14  0    # P+ Source/Drain implant (pSD.drawing)
+GatPoly      5   0    # Gate poly (GatPoly.drawing)
+NWell        31  0    # NWell.drawing (used for both nwell and pwell in IHP)
+Cont         6   0    # Contact (Cont.drawing)
+Metal1       8   0    # Metal1.drawing
+Metal1pin    8   2    # Metal1.pin  — pin shapes present in GDS lib cells
+Metal1text   8   25   # Metal1.text — text/label datatype
+Via1         19  0    # Via1.drawing
+Metal2       10  0    # Metal2.drawing
+Metal2pin    10  2    # Metal2.pin  — pin shapes present in write_driver.gds
+Metal2text   10  25   # Metal2.text
+Via2         29  0    # Via2.drawing
+Metal3       30  0    # Metal3.drawing
+Metal3pin    30  2    # Metal3.pin  — pin shapes in bitcell/replica/dummy
+Metal3text   30  25   # Metal3.text
+Via3         49  0    # Via3.drawing
+Metal4       50  0    # Metal4.drawing
+Metal4pin    50  2    # Metal4.pin
+Metal4text   50  25   # Metal4.text
+Via4         66  0    # Via4.drawing
+Metal5       67  0    # Metal5.drawing
+Metal5pin    67  2    # Metal5.pin
+Metal5text   67  25   # Metal5.text
+Via5         81  0    # Via5.drawing (M5 to TopMetal1)
+TopVia1      125 0    # TopVia1.drawing (TopMetal1 to TopMetal2)
+TopMetal1    126 0    # TopMetal1.drawing
+TopMetal1pin 126 2    # TopMetal1.pin
+TopMetal1txt 126 25   # TopMetal1.text
+TopVia2      133 0    # TopVia2.drawing
+TopMetal2    134 0    # TopMetal2.drawing
+TopMetal2pin 134 2    # TopMetal2.pin
+TopMetal2txt 134 25   # TopMetal2.text
+TEXT         63  0    # TEXT.drawing (debug annotation)
+TextLegacy   239 0    # Text.drawing (legacy PDK text layer)
+DigiBnd      16  0    # DigiBnd.drawing (digital cell boundary)
+prBoundary   189 4    # prBoundary (KLayout stdcell boundary, datatype 4)

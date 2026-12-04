@@ -5,10 +5,13 @@
 # (acting for and on behalf of Oklahoma State University)
 # All rights reserved.
 #
+from math import sqrt
 from openram import debug
 from openram.base import design
 from openram.base import vector
+from openram.base.utils import ceil
 from openram.sram_factory import factory
+from openram.tech import drc
 from openram import OPTS
 
 
@@ -137,6 +140,15 @@ class delay_chain(design):
             # Written this way to guarantee it goes right first if we are switching rows
             self.add_path("m2", [pin1_pos, vector(pin1_pos.x, mid_point.y), mid_point, vector(mid_point.x, pin2_pos.y), pin2_pos])
 
+    def grow_landing_min_area(self, pin, layer="m1"):
+        """
+        IHP: grow a via-stack end landing on an inverter pin to the metal min area
+        (Mn.d). Landings in the chain sit alone, so a square pad is safe.
+        """
+        if OPTS.tech_name != "ihp":
+            return
+        self.add_min_area_rect_center(layer, pin.center(), square=True)
+
     def route_inverters(self):
         """ Add metal routing for each of the fanout stages """
 
@@ -148,6 +160,7 @@ class delay_chain(design):
                 self.add_via_stack_center(from_layer=a_pin.layer,
                                           to_layer="m3",
                                           offset=a_pin.center())
+                self.grow_landing_min_area(a_pin)
 
             # Route an M3 horizontal wire to the furthest
             z_pin = inv.get_pin("Z")
@@ -159,6 +172,10 @@ class delay_chain(design):
             self.add_via_stack_center(from_layer=z_pin.layer,
                                       to_layer="m3",
                                       offset=z_pin.center())
+            self.grow_landing_min_area(a_pin)
+            # here a_pin climbs only to M2, so its M2 landing is bare too
+            self.grow_landing_min_area(a_pin, "m2")
+            self.grow_landing_min_area(z_pin)
             self.add_path("m3", [z_pin.center(), a_max.center()])
 
             # Route Z to the A of the next stage
@@ -185,10 +202,27 @@ class delay_chain(design):
         # due to the output pin when going up to M3
         a_pin = self.driver_inst_list[0].get_pin("A")
         mid_loc = vector(a_pin.cx() - self.m3_pitch, a_pin.cy())
-        self.add_via_stack_center(from_layer=a_pin.layer,
+        in_via = self.add_via_stack_center(from_layer=a_pin.layer,
                                         to_layer="m2",
                                         offset=mid_loc)
-        self.add_path(a_pin.layer, [a_pin.center(), mid_loc])
+        # IHP: draw the reach as tall as the via1 M1 enclosure it ends on; at the
+        # A pin's min width it leaves a notch on both sides of that enclosure (M1.b).
+        if OPTS.tech_name == "ihp":
+            enclosure_h = in_via.mod.first_layer_height if in_via else a_pin.height()
+            path_width = max(a_pin.height(), enclosure_h)
+        else:
+            path_width = None
+        self.add_path(a_pin.layer, [a_pin.center(), mid_loc], width=path_width)
+
+        # IHP: the `in` M2 landing and the A pin's M2 pad are one m3 pitch apart,
+        # under M2 space (M2.b); both are the same net, so join them.
+        if OPTS.tech_name == "ihp":
+            side = ceil(sqrt(drc("minarea_m2")))
+            ll = vector(mid_loc.x - 0.5 * side, a_pin.cy() - 0.5 * side)
+            self.add_rect(layer="m2",
+                          offset=ll,
+                          width=(a_pin.cx() + 0.5 * side) - ll.x,
+                          height=side)
 
         self.add_layout_pin_rect_center(text="in",
                                         layer="m2",

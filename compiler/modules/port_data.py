@@ -524,17 +524,35 @@ class port_data(design):
             wdriver_pos = wdriver_en_pin.rc() - vector(self.m2_pitch, 0)
             mid_pos = vector(wdriver_pos.x, wmask_pos.y)
 
-            # Add driver on mask output
-            self.add_via_stack_center(from_layer=wmask_out_pin.layer,
-                                      to_layer="m1",
-                                      offset=wmask_pos)
-            # Add via for the write driver array's enable input
-            self.add_via_stack_center(from_layer=wdriver_en_pin.layer,
-                                      to_layer="m2",
-                                      offset=wdriver_pos)
+            if OPTS.tech_name == "ihp":
+                # Route the horizontal leg on M1 and the vertical leg on M4
+                # (M4 is vertical-preferred, M3 horizontal). The enable climbs
+                # up from the write driver M3 pin to M4 instead of dropping to M2.
+                # add_wire only spans adjacent metals, so route the M1->M4
+                # transition manually with a via stack at the corner.
+                self.add_via_stack_center(from_layer=wmask_out_pin.layer,
+                                          to_layer="m1",
+                                          offset=wmask_pos)
+                self.add_path("m1", [wmask_pos, mid_pos])
+                self.add_via_stack_center(from_layer="m1",
+                                          to_layer="m4",
+                                          offset=mid_pos)
+                self.add_path("m4", [mid_pos, wdriver_pos])
+                self.add_via_stack_center(from_layer=wdriver_en_pin.layer,
+                                          to_layer="m4",
+                                          offset=wdriver_pos)
+            else:
+                # Add driver on mask output
+                self.add_via_stack_center(from_layer=wmask_out_pin.layer,
+                                          to_layer="m1",
+                                          offset=wmask_pos)
+                # Add via for the write driver array's enable input
+                self.add_via_stack_center(from_layer=wdriver_en_pin.layer,
+                                          to_layer="m2",
+                                          offset=wdriver_pos)
 
-            # Route between write mask AND array and write driver array
-            self.add_wire(self.m1_stack, [wmask_pos, mid_pos, wdriver_pos])
+                # Route between write mask AND array and write driver array
+                self.add_wire(self.m1_stack, [wmask_pos, mid_pos, wdriver_pos])
 
     def route_column_mux_to_precharge_array(self, port):
         """ Routing of BL and BR between col mux and precharge array """

@@ -2,6 +2,7 @@ import math
 from datetime import *
 import numpy as np
 from openram import debug
+from openram import OPTS
 from .gdsPrimitives import *
 
 
@@ -775,19 +776,32 @@ class VlsiLayout:
                 label_text = label.textString[0:-1]
             else:
                 label_text = label.textString
-            try:
-                from openram.tech import layer_override
-                if layer_override[label_text]:
-                    shapes = self.getAllShapes((layer_override[label_text][0], None))
-                    if not shapes:
-                        shapes = self.getAllShapes(lpp)
-                    else:
-                        lpp = layer_override[label_text]
 
-
-
-            except:
-                pass
+            # IHP: per-cell layer override (a pin drawn on another layer in one cell only)
+            used_override = False
+            if OPTS.tech_name == "ihp":
+                cell_name = self.rootStructureName.rstrip("\x00")
+                try:
+                    from openram.tech import layer_override_per_cell
+                    override_layer = layer_override_per_cell[cell_name][label_text]
+                    override_shapes = self.getAllShapes((override_layer[0], None))
+                    if override_shapes:
+                        shapes = override_shapes
+                        lpp = override_layer
+                        used_override = True
+                except (ImportError, KeyError):
+                    pass
+            if not used_override:
+                try:
+                    from openram.tech import layer_override
+                    if layer_override[label_text]:
+                        shapes = self.getAllShapes((layer_override[label_text][0], None))
+                        if not shapes:
+                            shapes = self.getAllShapes(lpp)
+                        else:
+                            lpp = layer_override[label_text]
+                except:
+                    pass
             for boundary in shapes:
                 if self.labelInRectangle(user_coordinate, boundary):
                     pin_shapes.append((lpp, boundary))

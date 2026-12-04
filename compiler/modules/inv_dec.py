@@ -16,8 +16,13 @@ class inv_dec(design):
     INV for address decoders.
     """
 
-    def __init__(self, name="inv_dec", height=None):
+    def __init__(self, name="inv_dec", height=None, size=1):
         super().__init__(name, prop=props.inv_dec)
+        # A library cell: `size` (passed by and2_dec, and3_dec and
+        # hierarchical_predecode) only feeds the analytical model, as in nand2_dec.
+        self.size = size
+        self.nmos_size = size
+        self.pmos_size = parameter["beta"] * size
 
     def analytical_power(self, corner, load):
         """Returns dynamic and leakage power. Results in nW"""
@@ -64,3 +69,7 @@ class inv_dec(design):
         Overrides base class function.
         """
         self.add_graph_edges(graph, port_nets)
+
+    def is_non_inverting(self):
+        """Return input to output polarity for module (an inverter inverts)."""
+        return False

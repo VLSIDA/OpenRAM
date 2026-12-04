@@ -422,6 +422,9 @@ class stimuli():
                                   for lib in self.device_libraries))
             if lib_dirs:
                 ng_cfg.write("setcs sourcepath = ( $sourcepath {} )\n".format(" ".join(lib_dirs)))
+            # Technology-specific init, e.g. OSDI compact-model plugins (IHP PSP103)
+            for line in tech.spice.get("ngspice_init", []):
+                ng_cfg.write(line + "\n")
             ng_cfg.close()
 
             cmd = "{0} -b -o {2}timing.lis {1}".format(OPTS.spice_exe,

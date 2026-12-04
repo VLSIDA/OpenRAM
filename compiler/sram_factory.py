@@ -120,6 +120,18 @@ class sram_factory:
             self.module_indices[real_module_type] = 0
             self.objects[real_module_type] = []
 
+        # A library (hard) cell has one GDS/SPICE whatever the parameters (inv_dec is
+        # created with different sizes): reuse the first instance instead of making
+        # uniquely named variants (inv_dec_0, ...) whose files do not exist.
+        try:
+            from openram.tech import cell_properties
+            _cell_prop = getattr(cell_properties, real_module_type, None)
+            _is_hard_cell = _cell_prop is not None and getattr(_cell_prop, "hard_cell", False)
+        except ImportError:
+            _is_hard_cell = False
+        if _is_hard_cell and self.objects[real_module_type]:
+            return self.objects[real_module_type][0][1]
+
         # Either retreive a previous object or create a new one
         for obj in self.objects[real_module_type]:
             (obj_kwargs, obj_item) = obj

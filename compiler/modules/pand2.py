@@ -30,9 +30,11 @@ class pand2(pgate):
         self.create_insts()
 
     def create_modules(self):
+        # IHP: the NAND gets its own taps. Without them its bulk nets only reach
+        # vdd/gnd through the driver's taps, so it fails hierarchical LVS on its own.
         self.nand = factory.create(module_type="pnand2",
                                    height=self.height,
-                                   add_wells=False)
+                                   add_wells=(OPTS.tech_name == "ihp"))
 
         self.inv = factory.create(module_type="pdriver",
                                   size_list=[self.size],

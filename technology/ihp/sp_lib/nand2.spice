@@ -1,0 +1,8 @@
+** sch_path: layouts_by_chethan/nand2/xschem/nand2.sch
+.subckt nand2 A B Y VDD GND
+*.PININFO A:I B:I Y:O VDD:B GND:B
+MM2 Y A net1 GND sg13_lv_nmos w=0.6u l=0.13u ng=1
+MM3 Y B VDD VDD sg13_lv_pmos w=0.6u l=0.13u ng=1
+MM5 net1 B GND GND sg13_lv_nmos w=0.6u l=0.13u ng=1
+MM1 Y A VDD VDD sg13_lv_pmos w=0.6u l=0.13u ng=1
+.ends

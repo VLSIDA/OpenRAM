@@ -6,6 +6,7 @@
 # All rights reserved.
 #
 from openram import debug
+from openram import OPTS
 from openram.tech import drc, layer, preferred_directions
 from openram.tech import layer as tech_layers
 from .hierarchy_design import hierarchy_design
@@ -172,6 +173,18 @@ class contact(hierarchy_design):
         else:
             debug.error("Invalid second layer direction: ".format(self.directions[1]), -1)
 
+        # IHP: a well tap active must meet the active min area (Act.d). Widen it
+        # through a symmetric enclosure before anything is drawn, so the via stays
+        # centred in the active (pgate places the tap by the grown width).
+        if OPTS.tech_name == "ihp" and self.is_well_contact and self.first_layer_minarea > 0:
+            fl_height = max(self.contact_array_height + 2 * self.first_layer_vertical_enclosure,
+                            self.first_layer_minwidth)
+            fl_width = max(self.contact_array_width + 2 * self.first_layer_horizontal_enclosure,
+                           self.first_layer_minwidth)
+            if fl_width * fl_height < self.first_layer_minarea:
+                target_width = ceil(self.first_layer_minarea / fl_height)
+                self.first_layer_horizontal_enclosure += (target_width - fl_width) / 2
+
     def create_contact_array(self):
         """ Create the contact array at the origin"""
         # offset for the via array
@@ -227,7 +240,20 @@ class contact(hierarchy_design):
             first_layer_name = self.first_layer_name
 
         area = self.first_layer_width * self.first_layer_height
-        if area < self.first_layer_minarea and self.is_well_contact:
+        if self.is_well_contact and OPTS.tech_name == "ihp":
+            # IHP: a square tap active centred on the via. Extending it one way
+            # makes it wide and short, and its min-area implant then grows wide
+            # enough to reach nearby N+ active (pSD.d).
+            side = ceil(max(self.first_layer_minarea ** 0.5,
+                            self.contact_array_width + 2 * self.first_layer_enclosure,
+                            self.contact_array_height + 2 * self.first_layer_enclosure,
+                            self.first_layer_minwidth))
+            via_cx = self.via_layer_position.x + 0.5 * self.contact_array_width
+            via_cy = self.via_layer_position.y + 0.5 * self.contact_array_height
+            self.first_layer_width = side
+            self.first_layer_height = side
+            self.first_layer_position = vector(via_cx - 0.5 * side, via_cy - 0.5 * side)
+        elif area < self.first_layer_minarea and self.is_well_contact:
             if self.directions[0] == "V":
                 area_extend = (self.first_layer_minarea / self.first_layer_width) - self.first_layer_height
                 self.first_layer_height = ceil(self.first_layer_height + area_extend)
@@ -259,13 +285,33 @@ class contact(hierarchy_design):
                       height=self.second_layer_height)
 
     def create_implant_well_enclosures(self):
-        implant_position = self.first_layer_position - [drc("implant_enclose_active")] * 2
-        implant_width = self.first_layer_width + 2 * drc("implant_enclose_active")
-        implant_height = self.first_layer_height + 2 * drc("implant_enclose_active")
-        self.add_rect(layer="{}implant".format(self.implant_type),
-                      offset=implant_position,
-                      width=implant_width,
-                      height=implant_height)
+        implant_enclose = drc("implant_enclose_active")
+        # IHP: pSD encloses a P+ substrate tap by 0.03 um (pSD.c1), more than the
+        # generic implant_enclose_active.
+        if OPTS.tech_name == "ihp" and self.implant_type == "p" \
+                and "psd_enclosure_pactiv_pwell" in drc.keys():
+            implant_enclose = max(implant_enclose, drc("psd_enclosure_pactiv_pwell"))
+        implant_position = self.first_layer_position - [implant_enclose] * 2
+        implant_width = self.first_layer_width + 2 * implant_enclose
+        implant_height = self.first_layer_height + 2 * implant_enclose
+
+        # IHP: that implant is below the pSD min area (pSD.k); widen it, keeping
+        # the tight vertical enclosure.
+        if OPTS.tech_name == "ihp" and self.implant_type == "p" \
+                and "psd_minarea" in drc.keys():
+            min_area = drc("psd_minarea")
+            if implant_width * implant_height < min_area:
+                extra_per_side = ceil(0.5 * (min_area / implant_height - implant_width))
+                implant_position = implant_position - vector(extra_per_side, 0)
+                implant_width = implant_width + 2 * extra_per_side
+
+        # IHP: no drawn nSD. N+ is derived as not(pSD), the PDK cells draw none, and
+        # the LVS deck excludes gates under drawn nSD (see ptx.add_active).
+        if not (OPTS.tech_name == "ihp" and self.implant_type == "n"):
+            self.add_rect(layer="{}implant".format(self.implant_type),
+                          offset=implant_position,
+                          width=implant_width,
+                          height=implant_height)
 
         # Optionally implant well if layer exists
         well_layer = "{}well".format(self.well_type)

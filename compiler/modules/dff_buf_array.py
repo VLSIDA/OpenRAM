@@ -158,8 +158,11 @@ class dff_buf_array(design):
             # Vertical straps on ends if multiple rows
             left_dff_insts = [self.dff_insts[x, 0] for x in range(self.rows)]
             right_dff_insts = [self.dff_insts[x, self.columns-1] for x in range(self.rows)]
-            self.route_vertical_pins("vdd", left_dff_insts, xside="lx", yside="cy")
-            self.route_vertical_pins("gnd", right_dff_insts, xside="rx", yside="cy")
+            # IHP: vertical via landings; a horizontal one on the cell edge reaches past
+            # the 0.16 um rail within M1 space of the buffer's source column (M1.b)
+            directions = ("V", "V") if OPTS.tech_name == "ihp" else None
+            self.route_vertical_pins("vdd", left_dff_insts, xside="lx", yside="cy", directions=directions)
+            self.route_vertical_pins("gnd", right_dff_insts, xside="rx", yside="cy", directions=directions)
         else:
             for row in range(self.rows):
                 for col in range(self.columns):

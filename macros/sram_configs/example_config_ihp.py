@@ -1,0 +1,29 @@
+# IHP SG13G2 SRAM Configuration
+# Simple 32x32 test configuration
+
+word_size = 32
+num_words = 32
+
+num_rw_ports = 1
+num_r_ports = 0
+num_w_ports = 0
+
+tech_name = "ihp"
+nominal_corner_only = True
+process_corners = ["TT"]
+supply_voltages = [1.2]
+temperatures = [25]
+
+route_supplies = True
+check_lvsdrc = False  # Disable for initial test
+
+output_name = "sram_{0}rw{1}r{2}w_{3}_{4}_{5}".format(num_rw_ports,
+                                                      num_r_ports,
+                                                      num_w_ports,
+                                                      word_size,
+                                                      num_words,
+                                                      tech_name)
+output_path = "macro/{}".format(output_name)
+
+# sram_char.py: s_en0 is a top-level net (a bank port), so ngspice names it at the top
+sen_format = "X{name}{hier_sep}s_en"

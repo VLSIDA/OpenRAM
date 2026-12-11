@@ -9,6 +9,7 @@ from openram import debug
 from openram.base import design
 from openram.base import logical_effort
 from openram.base import vector
+from openram.base.utils import round_to_grid
 from openram.sram_factory import factory
 from openram.tech import layer, drc, spice
 from openram.tech import cell_properties as cell_props
@@ -161,6 +162,14 @@ class ptx(design):
             # Area is in u since it is microns square
             area_str = "pd={0:.2f} ps={0:.2f} as={1:.2f}u ad={1:.2f}u".format(perimeter_sd,
                                                                               area_sd)
+        elif OPTS.tech_name == "ihp":
+            # IHP: sg13_lv_nmos/pmos are PDK subcircuits (PSP103) that derive the S/D
+            # geometry themselves; called as X here, LVS keeps the M form.
+            main_str = "X{{0}} {{1}} {0} w={1}u l={2}u ng=1 m={3}".format(spice[self.tx_type],
+                                                                         self.tx_width,
+                                                                         self.channel_length,
+                                                                         self.mults)
+            area_str = ""
         else:
             main_str = "M{{0}} {{1}} {0} m={1} w={2}u l={3}u ".format(self.model_name,
                                                                       self.mults,
@@ -218,6 +227,16 @@ class ptx(design):
                                              directions=("V", "V"),
                                              dimensions=(1, self.num_contacts))
 
+        # IHP: active_contact_to_gate must give the contact its space to the gate
+        # (Cnt.f) and a dogbone's S/D bulge its space to the poly (Gat.d). Applied to
+        # every device, so the stacked nmos/pmos of a gate keep their gates aligned.
+        if OPTS.tech_name == "ihp":
+            cnt_f_actg = drc("contact_active_to_poly") - drc("active_enclosure_contact")
+            gat_d_actg = drc("poly_to_active")
+            min_actg = max(cnt_f_actg, gat_d_actg)
+            if self.active_contact_to_gate < min_actg:
+                self.active_contact_to_gate = round_to_grid(min_actg)
+
         # This is the extra poly spacing due to the poly contact to poly contact pitch
         # of contacted gates
         extra_poly_contact_width = self.poly_contact.width - self.poly_width
@@ -231,6 +250,11 @@ class ptx(design):
                               self.contacted_poly_pitch,
                               self.contact_pitch)
 
+        # IHP: a shared S/D contact between two gates needs its space to both (Cnt.f)
+        if OPTS.tech_name == "ihp":
+            cnt_f_pitch = 2 * drc("contact_active_to_poly") + self.poly_width + self.contact_width
+            self.poly_pitch = max(self.poly_pitch, round_to_grid(cnt_f_pitch))
+
         self.end_to_contact = 0.5 * self.active_contact.width
 
         # Active width is determined by enclosure on both ends and contacted pitch,
@@ -240,8 +264,17 @@ class ptx(design):
 
         # Active height is either the transistor width or the wide enough to enclose the active contact
         self.active_height = self.tx_width
+
+        # IHP: in a single-finger dogbone (contacts taller than the channel) the notch
+        # between the S and D bulges can fall under the active space (Act.b): widen.
+        if OPTS.tech_name == "ihp" and self.mults == 1 \
+           and self.active_height < self.active_contact.height:
+            min_active_width = 2 * self.active_contact.width + self.active_space
+            self.active_width = max(self.active_width, min_active_width)
+
         # Poly height must include poly extension over active
         self.poly_height = self.active_height + 2 * self.poly_extend_active
+
 
 
         self.active_offset = vector([self.well_enclose_active] * 2)
@@ -390,12 +423,28 @@ class ptx(design):
                                     height=self.active_height)
         # If the implant must enclose the active, shift offset
         # and increase width/height
-        enclose_width = self.implant_enclose_active
-        enclose_offset = [enclose_width] * 2
-        self.implant = self.add_rect(layer="{}implant".format(self.implant_type),
-                                     offset=self.active_offset - enclose_offset,
-                                     width=self.active_width + 2 * enclose_width,
-                                     height=self.active_height + 2 * enclose_width)
+        if OPTS.tech_name == "ihp" and self.implant_type == "p":
+            # IHP: pSD encloses the P+ active by 0.18 across the gate (pSD.c) and the
+            # gate by 0.30 along it (pSD.i). The 0.01 margin makes the pSD of mirrored,
+            # abutting rows merge despite placement rounding (no pSD.b notch).
+            h_enc = drc("psd_enclosure_pactiv_nwell")          # 0.18 (pSD.c)
+            v_enc = drc("psd_enclosure_pfet_gate") + 0.01      # 0.30 (pSD.i) + merge margin
+            enclose_offset = vector(h_enc, v_enc)
+            self.implant = self.add_rect(layer="pimplant",
+                                         offset=self.active_offset - enclose_offset,
+                                         width=self.active_width + 2 * h_enc,
+                                         height=self.active_height + 2 * v_enc)
+        elif OPTS.tech_name == "ihp":
+            # IHP: no drawn nSD. N+ is not(pSD), and the LVS deck does not extract a
+            # gate under drawn nSD (mos_exclude in mos_derivations.lvs).
+            pass
+        else:
+            enclose_width = self.implant_enclose_active
+            enclose_offset = [enclose_width] * 2
+            self.implant = self.add_rect(layer="{}implant".format(self.implant_type),
+                                         offset=self.active_offset - enclose_offset,
+                                         width=self.active_width + 2 * enclose_width,
+                                         height=self.active_height + 2 * enclose_width)
 
     def add_well_implant(self):
         """

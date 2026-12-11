@@ -3,8 +3,11 @@
 # Copyright (c) 2016-2024 Regents of the University of California, Santa Cruz
 # All rights reserved.
 #
-from openram import sram_config
+import os
+import re
 from math import ceil
+from openram import debug
+from openram import sram_config
 from openram import OPTS
 
 
@@ -23,6 +26,21 @@ class fake_sram(sram_config):
             self.num_wmasks = int(ceil(self.word_size / self.write_size))
         else:
             self.num_wmasks = 0
+
+    def read_size(self, sp_file):
+        """
+        Read the macro size, which the .lib area needs, from the LEF file next
+        to the given spice netlist.
+        """
+        self.width = self.height = 0
+        lef_file = os.path.splitext(sp_file)[0] + ".lef"
+        if os.path.exists(lef_file):
+            with open(lef_file) as f:
+                size = re.search(r"^\s*SIZE\s+(\S+)\s+BY\s+(\S+)", f.read(), re.M)
+            if size:
+                self.width, self.height = float(size.group(1)), float(size.group(2))
+        if not self.width:
+            debug.warning("No macro size found in {}. The .lib area will be 0.".format(lef_file))
 
     def setup_multiport_constants(self):
         """

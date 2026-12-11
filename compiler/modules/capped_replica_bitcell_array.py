@@ -8,6 +8,7 @@ from openram import debug
 from openram.base import vector
 from openram.base import contact
 from openram.sram_factory import factory
+from openram import tech
 from openram.tech import drc, spice
 from openram.tech import cell_properties as props
 from openram.tech import connect_ring_bottom, connect_ring_left, connect_ring_right, connect_ring_top
@@ -279,6 +280,13 @@ class capped_replica_bitcell_array(bitcell_base_array):
         tech_pitch = max(getattr(self, "{}_pitch".format(v_layer)),
                          getattr(self, "{}_pitch".format(h_layer)))
         self.supply_rail_pitch = max(drc_pitch, tech_pitch)
+        # A technology may ask for wider rails or a larger pitch: at the minimum
+        # pitch the supply router's inflated keep-out of one rail can cover the
+        # neighbouring opposite-net rail, which the router then cannot reach.
+        self.supply_rail_width = max(self.supply_rail_width, getattr(tech, "power_ring_width", 0))
+        self.supply_rail_pitch = max(self.supply_rail_pitch,
+                                     self.supply_rail_width + max(v_layer_space, h_layer_space),
+                                     getattr(tech, "power_ring_pitch", 0))
         self.add_power_ring(v_layer=v_layer, h_layer=h_layer, top=power_ring_top, bottom=power_ring_bottom, left=power_ring_left, right=power_ring_right)
         # Match metal widths used by route_vertical_side_pin / route_horizontal_side_pin for strap bridges.
         _vring = contact(layer_stack=self.supply_stack, directions=("H", "H"))

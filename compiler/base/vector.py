@@ -9,6 +9,12 @@ import math
 from openram import tech
 
 
+def _scalar(v):
+    """ float() of a number, or of a single-element numpy array/matrix (NumPy >= 2.4
+    no longer converts those implicitly). """
+    return float(v.item()) if hasattr(v, "item") else float(v)
+
+
 class vector():
     """
     This is the vector class to represent the coordinate
@@ -22,12 +28,12 @@ class vector():
         """ init function support two init method"""
         # will take single input as a coordinate
         if isinstance(x, (list,tuple,vector)):
-            self.x = float(x[0])
-            self.y = float(x[1])
+            self.x = _scalar(x[0])
+            self.y = _scalar(x[1])
         #will take two inputs as the values of a coordinate
         else:
-            self.x = float(x)
-            self.y = float(y)
+            self.x = _scalar(x)
+            self.y = _scalar(y)
         self._hash = hash((self.x,self.y))
 
     def __str__(self):

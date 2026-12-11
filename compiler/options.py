@@ -131,6 +131,10 @@ class options(optparse.Values):
     supply_pin_type = "ring"
     # This determines whether LVS and DRC is checked at all.
     check_lvsdrc = False
+    # When False, LVS is skipped while DRC still runs (requires check_lvsdrc=True).
+    # Useful to speed up iteration when only DRC/routing results matter and LVS
+    # is slow. Default True preserves the original behavior for all configs.
+    check_lvs = True
     # This determines whether LVS and DRC is checked for every submodule.
     inline_lvsdrc = False
     # Remove noncritical memory cells for characterization speed-up

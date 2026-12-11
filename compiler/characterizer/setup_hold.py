@@ -62,7 +62,7 @@ class setup_hold():
                         correct_value=correct_value)
 
         self.write_clock()
-        self.sf.write(".include {}\n".format(temp_meas))
+        self.sf.write(".include {}\n".format(self.stim.rel_path(temp_meas)))
 
         self.write_measures(mode=mode,
                             correct_value=correct_value)

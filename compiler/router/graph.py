@@ -33,6 +33,8 @@ class graph:
         self.target_nodes = []
         self._blockage_bbox_tree = None
         self._via_bbox_tree = None
+        self._nodes = None
+        self._lazy = None
 
 
     # The bbox trees are only needed by the per-node methods
@@ -257,7 +259,7 @@ class graph:
             self.save_end_nodes()
         debug.info(4, "Number of blockages detected in the routing region: {}".format(len(self.graph_blockages)))
         debug.info(4, "Number of vias detected in the routing region: {}".format(len(self.graph_vias)))
-        debug.info(4, "Number of nodes in the routing graph: {}".format(len(self.nodes)))
+        debug.info(4, "Number of nodes in the routing graph: {}".format(self.node_count()))
 
 
     def find_graph_blockages(self, region):
@@ -672,28 +674,27 @@ class graph:
         via[base] = base + 1
         via[base + 1] = base
 
-        # Create the nodes in creation order
+        # Nodes in creation order. They are created lazily (see `lazy_node`):
+        # a graph has far more nodes than A* visits. Ids are reserved now,
+        # in creation order, so they compare exactly as eager ones would.
         flat_alive = numpy.nonzero(alive.transpose(1, 2, 0).reshape(-1))[0]
-        # (graph_node.__init__ without its per-node checks: same ids, same
-        # vector3d centers)
-        nodes = []
-        node_at = {}
-        new_node = graph_node.__new__
-        next_id = graph_node.next_id
-        for f in flat_alive.tolist():
-            ij = f >> 1
-            node = new_node(graph_node)
-            node.id = next_id
-            next_id += 1
-            node.center = vector3d(x_values[ij // ny], y_values[ij % ny], f & 1)
-            node.remove = False
-            nodes.append(node)
-            node_at[f] = node
-        graph_node.next_id = next_id
-        links = numpy.stack([down, left, via, up, right], axis=1)[flat_alive].tolist()
-        for node, link in zip(nodes, links):
-            node.neighbors = [node_at[t] for t in link if t >= 0]
-        self.nodes = nodes
+        count = len(flat_alive)
+        rank_of = numpy.full(total + 1, -1, dtype=numpy.int64)
+        rank_of[flat_alive] = numpy.arange(count)
+        links = numpy.stack([down, left, via, up, right], axis=1)[flat_alive]
+        # -1 (no neighbor) maps to rank_of[-1] == -1
+        links = rank_of[links].tolist()
+        ij = flat_alive >> 1
+        self._lazy = {
+            "base": graph_node.next_id,
+            "x": [x_values[i] for i in (ij // ny).tolist()],
+            "y": [y_values[j] for j in (ij % ny).tolist()],
+            "z": (flat_alive & 1).tolist(),
+            "links": links,
+            "cache": {},
+        }
+        graph_node.next_id += count
+        self._nodes = None
 
         # Source and target nodes (as save_end_nodes)
         def inside_mask(shape):
@@ -704,14 +705,49 @@ class graph:
             my = (Y <= max(ll.y, ur.y)) & (Y >= min(ll.y, ur.y))
             mask[:, :, z] = mx[:, None] & my[None, :]
             return mask.reshape(-1)[flat_alive]
-        in_source = inside_mask(self.source).tolist()
-        in_target = inside_mask(self.target).tolist()
-        for node, s, t in zip(nodes, in_source, in_target):
-            if s:
-                self.source_nodes.append(node)
-            elif t:
-                self.target_nodes.append(node)
+        in_source = inside_mask(self.source)
+        in_target = inside_mask(self.target) & ~in_source
+        self._source_ranks = numpy.nonzero(in_source)[0].tolist()
+        self._target_ranks = numpy.nonzero(in_target)[0].tolist()
+        self.source_nodes.extend(self.get_lazy_node(k) for k in self._source_ranks)
+        self.target_nodes.extend(self.get_lazy_node(k) for k in self._target_ranks)
         return True
+
+
+    def get_lazy_node(self, rank):
+        """ Return the node with the given rank of a lazily built graph. """
+        lazy = self._lazy
+        cache = lazy["cache"]
+        node = cache.get(rank)
+        if node is None:
+            node = lazy_node.__new__(lazy_node)
+            node.id = lazy["base"] + rank
+            node.center = vector3d(lazy["x"][rank], lazy["y"][rank], lazy["z"][rank])
+            node.remove = False
+            node._graph = self
+            node._rank = rank
+            node._neighbors = None
+            cache[rank] = node
+        return node
+
+
+    def node_count(self):
+        """ Return the number of nodes without creating lazy ones. """
+        if self._nodes is None and self._lazy is not None:
+            return len(self._lazy["z"])
+        return len(self.nodes)
+
+
+    @property
+    def nodes(self):
+        if self._nodes is None and self._lazy is not None:
+            self._nodes = [self.get_lazy_node(k) for k in range(len(self._lazy["z"]))]
+        return self._nodes
+
+    @nodes.setter
+    def nodes(self, nodes):
+        self._nodes = nodes
+        self._lazy = None
 
 
     @staticmethod
@@ -773,6 +809,9 @@ class graph:
         Find the shortest path from the source node to target node using the
         A* algorithm.
         """
+
+        if self._lazy is not None and self._nodes is None:
+            return self.find_shortest_path_lazy()
 
         # Heuristic function to calculate the scores: the distance to the closest
         # target, over all targets at once with numpy (the same float operations
@@ -846,3 +885,112 @@ class graph:
 
         # Return None if not connected
         return None
+
+
+def _find_shortest_path_lazy(self):
+    """
+    `find_shortest_path` on a lazily built graph, working on node ranks and
+    plain lists instead of node objects. It does the same float operations
+    in the same order (edge costs of `graph_node.get_edge_cost`, the numpy
+    heuristic, heap keys (f, id)), so it visits the nodes in the same order
+    and returns the same path, as node objects.
+    """
+    lazy = self._lazy
+    xs = lazy["x"]
+    ys = lazy["y"]
+    zs = lazy["z"]
+    links = lazy["links"]
+    base = lazy["base"]
+    grid = drc["grid"]
+
+    tx = numpy.array([xs[k] for k in self._target_ranks], dtype=float)
+    ty = numpy.array([ys[k] for k in self._target_ranks], dtype=float)
+    tz = numpy.array([zs[k] for k in self._target_ranks], dtype=float)
+    h_cache = {}
+    has_targets = len(tx) > 0
+
+    def h(k):
+        """ Return the estimated distance to the closest target. """
+        value = h_cache.get(k)
+        if value is None:
+            value = float("inf")
+            if has_targets:
+                value = float((numpy.abs(tx - xs[k]) + numpy.abs(ty - ys[k]) + numpy.abs(tz - zs[k])).min())
+            h_cache[k] = value
+        return value
+
+    target_set = set(self._target_ranks)
+    queue = []
+    close_set = set()
+    came_from = {}
+    g_scores = {}
+
+    for k in self._source_ranks:
+        g_scores[k] = 0
+        heapq.heappush(queue, (h(k), base + k, k))
+
+    while queue:
+        current = heapq.heappop(queue)[2]
+        if current in close_set:
+            continue
+        close_set.add(current)
+
+        if current in target_set:
+            path = []
+            while current in came_from:
+                path.append(current)
+                current = came_from[current]
+            path.append(current)
+            path.reverse()
+            return [self.get_lazy_node(k) for k in path]
+
+        cx = xs[current]
+        cy = ys[current]
+        cz = zs[current]
+        prev = came_from.get(current)
+        if prev is not None:
+            prev_dir = (cx == xs[prev], cy == ys[prev])
+        g_current = g_scores[current]
+        for k in links[current]:
+            if k < 0:
+                continue
+            ox = xs[k]
+            oy = ys[k]
+            # graph_node.get_edge_cost
+            is_vertical = cx == ox
+            layer_dist = abs(cx - ox) + abs(cy - oy)
+            if is_vertical != bool(cz):
+                layer_dist *= 4
+            if prev is not None and prev_dir != (cx == ox, cy == oy):
+                layer_dist += grid
+            via_dist = abs(cz - zs[k]) * 2
+            tentative_score = layer_dist + via_dist + g_current
+            if k not in g_scores or tentative_score < g_scores[k]:
+                came_from[k] = current
+                g_scores[k] = tentative_score
+                heapq.heappush(queue, (tentative_score + h(k), base + k, k))
+
+    return None
+
+
+graph.find_shortest_path_lazy = _find_shortest_path_lazy
+
+
+class lazy_node(graph_node):
+    """
+    A graph node of a graph built by `generate_graph_fast`, created on first
+    use. Its neighbor list is built on first access, in the same order as
+    `generate_graph_nodes` would have built it.
+    """
+
+    @property
+    def neighbors(self):
+        if self._neighbors is None:
+            graph = self._graph
+            self._neighbors = [graph.get_lazy_node(k)
+                               for k in graph._lazy["links"][self._rank] if k >= 0]
+        return self._neighbors
+
+    @neighbors.setter
+    def neighbors(self, neighbors):
+        self._neighbors = neighbors

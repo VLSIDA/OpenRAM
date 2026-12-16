@@ -919,6 +919,7 @@ class VlsiLayout:
         # Get all of the shapes on the layer at all levels
         # and transform them to the current level
         shapes = self.getAllShapes(lpp)
+        shapes_array = None
 
         for label in labels:
             label_coordinate = label.coordinates[0]
@@ -942,9 +943,15 @@ class VlsiLayout:
 
             except:
                 pass
-            for boundary in shapes:
-                if self.labelInRectangle(user_coordinate, boundary):
-                    pin_shapes.append((lpp, boundary))
+            # labelInRectangle for every shape, with numpy (same comparisons)
+            if shapes_array is None or shapes_array[0] is not shapes:
+                rects = np.array([boundary[0:4] for boundary in shapes], dtype=float).reshape(-1, 4)
+                shapes_array = (shapes, rects)
+            rects = shapes_array[1]
+            (cx, cy) = user_coordinate
+            inside = (cx >= rects[:, 0]) & (cx <= rects[:, 2]) & (cy >= rects[:, 1]) & (cy <= rects[:, 3])
+            for k in np.nonzero(inside)[0].tolist():
+                pin_shapes.append((lpp, shapes[k]))
 
             try:
                 self.pins[label_text]

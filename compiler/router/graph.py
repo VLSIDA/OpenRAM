@@ -8,16 +8,22 @@ import numpy
 from copy import deepcopy
 from openram import debug
 from openram.base.vector import vector
+from openram.base.vector3d import vector3d
 from openram.tech import drc
 from .bbox import bbox
 from .bbox_node import bbox_node
 from .graph_node import graph_node
 from .graph_probe import graph_probe
 from .graph_utils import snap
+from .shape_index import shape_list
 
 
 class graph:
     """ This is the graph created from the blockages. """
+
+    # Build graphs with `generate_graph_fast` (same graph,
+    # much faster). Set to False to use the original per-node method.
+    use_fast_graph = True
 
     def __init__(self, router):
 
@@ -25,6 +31,32 @@ class graph:
         self.router = router
         self.source_nodes = []
         self.target_nodes = []
+        self._blockage_bbox_tree = None
+        self._via_bbox_tree = None
+
+
+    # The bbox trees are only needed by the per-node methods
+    # (is_node_blocked, is_probe_blocked, is_via_blocked); the fast graph
+    # builder doesn't use them, so they're built on first use.
+    @property
+    def blockage_bbox_tree(self):
+        if self._blockage_bbox_tree is None:
+            self.build_bbox_trees()
+        return self._blockage_bbox_tree
+
+    @blockage_bbox_tree.setter
+    def blockage_bbox_tree(self, tree):
+        self._blockage_bbox_tree = tree
+
+    @property
+    def via_bbox_tree(self):
+        if self._via_bbox_tree is None and len(self.graph_vias):
+            self.build_bbox_trees()
+        return self._via_bbox_tree
+
+    @via_bbox_tree.setter
+    def via_bbox_tree(self, tree):
+        self._via_bbox_tree = tree
 
 
     def is_routable(self, shape):
@@ -213,12 +245,16 @@ class graph:
         region.bbox(self.graph_blockages)
         # Find and include edge shapes to prevent DRC errors
         self.find_graph_blockages(region)
-        # Build the bbox tree
-        self.build_bbox_trees()
-        # Generate the graph nodes from cartesian values
-        self.generate_graph_nodes(x_values, y_values)
-        # Save the graph nodes that lie in source and target shapes
-        self.save_end_nodes()
+        # Generate the graph nodes from cartesian values. The fast version
+        # builds the same graph with numpy rasters instead of bbox-tree
+        # queries per node; it returns False (and nothing is changed) when
+        # it can't guarantee the same result, e.g. off-grid coordinates.
+        if not (graph.use_fast_graph and self.generate_graph_fast(x_values, y_values)):
+            # Build the bbox tree
+            self.build_bbox_trees()
+            self.generate_graph_nodes(x_values, y_values)
+            # Save the graph nodes that lie in source and target shapes
+            self.save_end_nodes()
         debug.info(4, "Number of blockages detected in the routing region: {}".format(len(self.graph_blockages)))
         debug.info(4, "Number of vias detected in the routing region: {}".format(len(self.graph_vias)))
         debug.info(4, "Number of nodes in the routing graph: {}".format(len(self.nodes)))
@@ -232,7 +268,13 @@ class graph:
         # against every included blockage, and doing that for each blockage of
         # the design made this loop quadratic in the number of blockages.
         included = {self.blockage_key(blockage) for blockage in self.graph_blockages}
-        for blockage in self.router.blockages:
+        blockages = self.router.blockages
+        if isinstance(blockages, shape_list):
+            # Only the blockages near the region (list order kept); the
+            # index applies the same inclusive overlap test as overlaps()
+            (rll, rur) = region.rect
+            blockages = blockages.query(rll.x, rll.y, rur.x, rur.y)
+        for blockage in blockages:
             # Skip if already included
             key = self.blockage_key(blockage)
             if key in included:
@@ -244,13 +286,22 @@ class graph:
                 self.graph_blockages.append(blockage)
                 included.add(key)
         # Make sure that the source or target fake pins are included as blockage
+        # (only cores with the same layer and rectangle can be equal)
+        cores = {}
+        for blockage in self.graph_blockages:
+            core = blockage.get_core()
+            (ll, ur) = core.rect
+            cores.setdefault((core.lpp, ll.x, ll.y, ur.x, ur.y), []).append(core)
         for shape in [self.source, self.target]:
-            for blockage in self.graph_blockages:
-                blockage = blockage.get_core()
+            (ll, ur) = shape.rect
+            for blockage in cores.get((shape.lpp, ll.x, ll.y, ur.x, ur.y), []):
                 if shape == blockage:
                     break
             else:
                 self.graph_blockages.append(shape)
+                core = shape.get_core()
+                (ll, ur) = core.rect
+                cores.setdefault((core.lpp, ll.x, ll.y, ur.x, ur.y), []).append(core)
 
 
     @staticmethod
@@ -269,15 +320,23 @@ class graph:
     def find_graph_vias(self, region):
         """ Find vias that overlap the routing region. """
 
-        for via in self.router.vias:
-            # Skip if already included
-            if via in self.graph_vias:
+        vias = self.router.vias
+        if isinstance(vias, shape_list):
+            (rll, rur) = region.rect
+            vias = vias.query(rll.x, rll.y, rur.x, rur.y)
+        included = set()
+        for via in vias:
+            # Skip if already included (an equal via is in the list; the
+            # vias are all graph_shapes, so equal means equal key)
+            key = self.blockage_key(via)
+            if key in included:
                 continue
             # Set the regions's lpp to current via's lpp so that the
             # overlaps method works
             region.lpp = via.lpp
             if region.overlaps(via):
                 self.graph_vias.append(via)
+                included.add(key)
 
 
     def build_bbox_trees(self):
@@ -379,6 +438,301 @@ class graph:
 
         # Remove marked nodes
         self.remove_blocked_nodes()
+
+
+    def generate_graph_fast(self, x_values, y_values):
+        """
+        Build the same graph as `build_bbox_trees` + `generate_graph_nodes` +
+        `save_end_nodes`, but with numpy rasters over the Hanan grid instead
+        of a bbox-tree query per node and per probe:
+
+        - node blocked: as `is_node_blocked` (any non-routable blockage on
+          the node's layer contains it, or a routable one rejects it, unless
+          the node is a safe point of the source or target);
+        - probe blocked: as `is_probe_blocked`; a probe between two grid
+          points overlaps a rectangle exactly when one of the unit grid
+          segments it is made of does, so non-routable blockages are
+          rasterized onto unit segments; probes that touch a routable
+          blockage are checked exactly;
+        - via blocked: as `is_via_blocked`;
+        - nodes are created only if not blocked, in the same order (so A*
+          breaks ties the same way), and each node's neighbor list is in the
+          order `generate_graph_nodes` builds it: down, left, via, up, right.
+
+        Values that need `snap()` arithmetic are compared as integers in grid
+        units. Returns False, without changing anything, if a coordinate is
+        not on that grid (the caller then uses the original method).
+        """
+        r = self.router
+        nx = len(x_values)
+        ny = len(y_values)
+        X = numpy.array(x_values, dtype=float)
+        Y = numpy.array(y_values, dtype=float)
+
+        # Integer grid units for the comparisons done after snap()
+        decimals = len(str(drc["grid"]).split('.')[1])
+        scale = 10 ** decimals
+
+        def to_int(values):
+            a = numpy.asarray(values, dtype=float) * scale
+            ai = numpy.rint(a)
+            if not numpy.all(numpy.abs(a - ai) < 1e-6):
+                return None
+            return ai.astype(numpy.int64)
+
+        XI = to_int(X)
+        YI = to_int(Y)
+        if XI is None or YI is None:
+            return False
+
+        wide = r.track_wire
+        half_wide = r.half_wire
+        spacing = snap(r.track_space + half_wide + drc["grid"])
+        consts = to_int([half_wide, spacing])
+        if consts is None:
+            return False
+        ihalf, ispacing = int(consts[0]), int(consts[1])
+        lpps = [r.get_lpp(0), r.get_lpp(1)]
+
+        # Node rasters [z, i, j]
+        hard = numpy.zeros((2, nx, ny), dtype=bool)
+        soft = numpy.zeros((2, nx, ny), dtype=bool)
+        keep = numpy.zeros((2, nx, ny), dtype=bool)
+        # Unit segment rasters: vertical vseg[z, i, j] = (x_i, y_j)-(x_i, y_j+1),
+        # horizontal hseg[z, i, j] = (x_i, y_j)-(x_i+1, y_j)
+        vseg = numpy.zeros((2, nx, max(ny - 1, 0)), dtype=bool)
+        hseg = numpy.zeros((2, max(nx - 1, 0), ny), dtype=bool)
+        vseg_r = numpy.zeros_like(vseg)
+        hseg_r = numpy.zeros_like(hseg)
+        # Routable blockages per probe layer: inflated rect and core rect
+        probe_routable = [[], []]
+
+        node_work = []
+        blockages = self.graph_blockages
+        rects = [blockage.rect for blockage in blockages]
+        I0 = numpy.searchsorted(X, [ll.x for (ll, ur) in rects], "left").tolist()
+        I1 = numpy.searchsorted(X, [ur.x for (ll, ur) in rects], "right").tolist()
+        J0 = numpy.searchsorted(Y, [ll.y for (ll, ur) in rects], "left").tolist()
+        J1 = numpy.searchsorted(Y, [ur.y for (ll, ur) in rects], "right").tolist()
+        # Layer of a blockage for nodes (zindex) and for probes (same_lpp)
+        layer_info = {}
+        for k, blockage in enumerate(blockages):
+            (ll, ur) = rects[k]
+            i0 = I0[k]
+            i1 = I1[k]
+            j0 = J0[k]
+            j1 = J1[k]
+            routable = self.is_routable(blockage)
+            info = layer_info.get(blockage.lpp)
+            if info is None:
+                info = (r.get_zindex(blockage.lpp),
+                        [pz for pz in (0, 1) if blockage.same_lpp(blockage.lpp, lpps[pz])])
+                layer_info[blockage.lpp] = info
+            (z, probe_layers) = info
+            # Nodes (layer by zindex, as is_node_blocked)
+            if i0 < i1 and j0 < j1:
+                if routable:
+                    node_work.append((blockage, z, i0, i1, j0, j1))
+                else:
+                    hard[z, i0:i1, j0:j1] = True
+            # Probes (layer by same_lpp, as is_probe_blocked)
+            sj0 = max(j0 - 1, 0)
+            sj1 = min(j1, ny - 1)
+            si0 = max(i0 - 1, 0)
+            si1 = min(i1, nx - 1)
+            for pz in probe_layers:
+                vs = vseg_r if routable else vseg
+                hs = hseg_r if routable else hseg
+                if i0 < i1 and sj0 < sj1:
+                    vs[pz, i0:i1, sj0:sj1] = True
+                if si0 < si1 and j0 < j1:
+                    hs[pz, si0:si1, j0:j1] = True
+                if routable:
+                    (cll, cur) = blockage.get_core().rect
+                    probe_routable[pz].append((ll.x, ll.y, ur.x, ur.y,
+                                               cll.x, cll.y, cur.x, cur.y))
+
+        # Routable blockages: the checks of is_node_blocked, in grid units
+        for (blockage, z, i0, i1, j0, j1) in node_work:
+            core = blockage.get_core()
+            (cll, cur) = core.rect
+            xs = X[i0:i1]
+            ys = Y[j0:j1]
+            xi = XI[i0:i1]
+            yi = YI[j0:j1]
+            inside_x = (cll.x <= xs) & (xs <= cur.x)
+            inside_y = (cll.y <= ys) & (ys <= cur.y)
+            lengths = [core.width(), core.height()]
+            centers = core.center()
+            vals = to_int([cll.x, cur.x, cll.y, cur.y, centers.x, centers.y])
+            xsafe, ysafe = self.get_safe_pin_values(core)
+            sx = to_int(xsafe)
+            sy = to_int(ysafe)
+            if vals is None or sx is None or sy is None:
+                return False
+            if lengths[0] >= wide:
+                safe_x = numpy.minimum(numpy.abs(xi - vals[0]), numpy.abs(xi - vals[1])) >= ihalf
+            else:
+                safe_x = xi == vals[4]
+            if lengths[1] >= wide:
+                safe_y = numpy.minimum(numpy.abs(yi - vals[2]), numpy.abs(yi - vals[3])) >= ihalf
+            else:
+                safe_y = yi == vals[5]
+            xdiff = numpy.abs(xi[:, None] - sx[None, :]).min(axis=1)
+            ydiff = numpy.abs(yi[:, None] - sy[None, :]).min(axis=1)
+            inside = inside_x[:, None] & inside_y[None, :]
+            safe = inside & (safe_x[:, None] & safe_y[None, :])
+            exact = (xdiff == 0)[:, None] & (ydiff == 0)[None, :]
+            near = (xdiff < ispacing)[:, None] & (ydiff < ispacing)[None, :]
+            blocks = ~safe | (~exact & near)
+            soft[z, i0:i1, j0:j1] |= blocks
+            if core in [self.source, self.target]:
+                keep[z, i0:i1, j0:j1] |= safe & exact
+
+        removed = (hard | soft) & ~keep
+        alive = ~removed
+
+        # Via blocked (checked on the upper node's point, as is_via_blocked)
+        via_bad = numpy.zeros((nx, ny), dtype=bool)
+        if len(self.graph_vias):
+            count = numpy.zeros((nx, ny), dtype=numpy.int64)
+            for via in self.graph_vias:
+                (ll, ur) = via.rect
+                i0 = int(numpy.searchsorted(X, ll.x, "left"))
+                i1 = int(numpy.searchsorted(X, ur.x, "right"))
+                j0 = int(numpy.searchsorted(Y, ll.y, "left"))
+                j1 = int(numpy.searchsorted(Y, ur.y, "right"))
+                if i0 >= i1 or j0 >= j1:
+                    continue
+                count[i0:i1, j0:j1] += 1
+                c = via.center()
+                ci = int(numpy.searchsorted(X, c.x, "left"))
+                cj = int(numpy.searchsorted(Y, c.y, "left"))
+                if i0 <= ci < i1 and j0 <= cj < j1 and X[ci] == c.x and Y[cj] == c.y:
+                    count[ci, cj] -= 1
+            via_bad = count > 0
+
+        # Edges. Flat node index: (i * ny + j) * 2 + z (creation order)
+        total = nx * ny * 2
+        down = numpy.full(total, -1, dtype=numpy.int64)
+        up = numpy.full(total, -1, dtype=numpy.int64)
+        left = numpy.full(total, -1, dtype=numpy.int64)
+        right = numpy.full(total, -1, dtype=numpy.int64)
+        via = numpy.full(total, -1, dtype=numpy.int64)
+        for z in (0, 1):
+            # Vertical neighbors: consecutive alive nodes in a column
+            vcs = numpy.zeros((nx, ny), dtype=numpy.int64)
+            if ny > 1:
+                numpy.cumsum(vseg[z], axis=1, out=vcs[:, 1:])
+            vcs_r = numpy.zeros((nx, ny), dtype=numpy.int64)
+            if ny > 1:
+                numpy.cumsum(vseg_r[z], axis=1, out=vcs_r[:, 1:])
+            I, J = numpy.nonzero(alive[z])
+            if len(I) > 1:
+                same = I[1:] == I[:-1]
+                ia = I[:-1][same]
+                ja = J[:-1][same]
+                jb = J[1:][same]
+                blocked = (vcs[ia, jb] - vcs[ia, ja]) > 0
+                check = ~blocked & ((vcs_r[ia, jb] - vcs_r[ia, ja]) > 0)
+                if check.any():
+                    idx = numpy.nonzero(check)[0]
+                    blocked[idx] = self.routable_probes_blocked(probe_routable[z], X[ia[idx]], Y[ja[idx]], X[ia[idx]], Y[jb[idx]])
+                ok = ~blocked
+                lo = (ia[ok] * ny + ja[ok]) * 2 + z
+                hi = (ia[ok] * ny + jb[ok]) * 2 + z
+                down[hi] = lo
+                up[lo] = hi
+            # Horizontal neighbors: consecutive alive nodes in a row
+            hcs = numpy.zeros((nx, ny), dtype=numpy.int64)
+            if nx > 1:
+                numpy.cumsum(hseg[z], axis=0, out=hcs[1:, :])
+            hcs_r = numpy.zeros((nx, ny), dtype=numpy.int64)
+            if nx > 1:
+                numpy.cumsum(hseg_r[z], axis=0, out=hcs_r[1:, :])
+            J, I = numpy.nonzero(alive[z].T)
+            if len(J) > 1:
+                same = J[1:] == J[:-1]
+                jj = J[:-1][same]
+                ia = I[:-1][same]
+                ib = I[1:][same]
+                blocked = (hcs[ib, jj] - hcs[ia, jj]) > 0
+                check = ~blocked & ((hcs_r[ib, jj] - hcs_r[ia, jj]) > 0)
+                if check.any():
+                    idx = numpy.nonzero(check)[0]
+                    blocked[idx] = self.routable_probes_blocked(probe_routable[z], X[ia[idx]], Y[jj[idx]], X[ib[idx]], Y[jj[idx]])
+                ok = ~blocked
+                lo = (ia[ok] * ny + jj[ok]) * 2 + z
+                hi = (ib[ok] * ny + jj[ok]) * 2 + z
+                left[hi] = lo
+                right[lo] = hi
+        # Vias between the two layers
+        I, J = numpy.nonzero(alive[0] & alive[1] & ~via_bad)
+        base = (I * ny + J) * 2
+        via[base] = base + 1
+        via[base + 1] = base
+
+        # Create the nodes in creation order
+        flat_alive = numpy.nonzero(alive.transpose(1, 2, 0).reshape(-1))[0]
+        # (graph_node.__init__ without its per-node checks: same ids, same
+        # vector3d centers)
+        nodes = []
+        node_at = {}
+        new_node = graph_node.__new__
+        next_id = graph_node.next_id
+        for f in flat_alive.tolist():
+            ij = f >> 1
+            node = new_node(graph_node)
+            node.id = next_id
+            next_id += 1
+            node.center = vector3d(x_values[ij // ny], y_values[ij % ny], f & 1)
+            node.remove = False
+            nodes.append(node)
+            node_at[f] = node
+        graph_node.next_id = next_id
+        links = numpy.stack([down, left, via, up, right], axis=1)[flat_alive].tolist()
+        for node, link in zip(nodes, links):
+            node.neighbors = [node_at[t] for t in link if t >= 0]
+        self.nodes = nodes
+
+        # Source and target nodes (as save_end_nodes)
+        def inside_mask(shape):
+            mask = numpy.zeros((nx, ny, 2), dtype=bool)
+            (ll, ur) = shape.rect
+            z = r.get_zindex(shape.lpp)
+            mx = (X <= max(ll.x, ur.x)) & (X >= min(ll.x, ur.x))
+            my = (Y <= max(ll.y, ur.y)) & (Y >= min(ll.y, ur.y))
+            mask[:, :, z] = mx[:, None] & my[None, :]
+            return mask.reshape(-1)[flat_alive]
+        in_source = inside_mask(self.source).tolist()
+        in_target = inside_mask(self.target).tolist()
+        for node, s, t in zip(nodes, in_source, in_target):
+            if s:
+                self.source_nodes.append(node)
+            elif t:
+                self.target_nodes.append(node)
+        return True
+
+
+    @staticmethod
+    def routable_probes_blocked(rects, x0, y0, x1, y1):
+        """
+        For probes from (x0, y0) to (x1, y1) (arrays, x0 <= x1, y0 <= y1),
+        return whether a routable blockage blocks them as in
+        `is_probe_blocked`: its rect overlaps the probe but its core doesn't.
+        """
+        rects = numpy.array(rects, dtype=float).reshape(-1, 8)
+        result = numpy.zeros(len(x0), dtype=bool)
+        step = max(1, 2000000 // max(len(rects), 1))
+        for s in range(0, len(x0), step):
+            px0 = x0[s:s + step, None]
+            py0 = y0[s:s + step, None]
+            px1 = x1[s:s + step, None]
+            py1 = y1[s:s + step, None]
+            hit = (rects[:, 0] <= px1) & (px0 <= rects[:, 2]) & (rects[:, 1] <= py1) & (py0 <= rects[:, 3])
+            core = (rects[:, 4] <= px1) & (px0 <= rects[:, 6]) & (rects[:, 5] <= py1) & (py0 <= rects[:, 7])
+            result[s:s + step] = (hit & ~core).any(axis=1)
+        return result
 
 
     def mark_blocked_nodes(self):

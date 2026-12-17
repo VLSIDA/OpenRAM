@@ -213,13 +213,15 @@ class supply_router(router):
 
         # Create an adjacency matrix that connects all pins
         edges = [[0] * pin_count for i in range(pin_count)]
+        # Whether each pin is fake (list membership, checked once per pin)
+        fake = [pin in self.fake_pins for pin in pins]
         for i in range(pin_count):
             for j in range(pin_count):
                 # Skip if they're the same pin
                 if i == j:
                     continue
                 # Skip if both pins are fake
-                if pins[i] in self.fake_pins and pins[j] in self.fake_pins:
+                if fake[i] and fake[j]:
                     continue
                 edges[i][j] = pins[i].distance(pins[j])
 

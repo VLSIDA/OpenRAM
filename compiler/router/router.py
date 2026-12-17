@@ -13,6 +13,8 @@ from openram import OPTS
 from .graph_shape import graph_shape
 from .graph_utils import snap
 from .router_tech import router_tech
+from .shape_index import shape_list
+_shape_list_type = shape_list
 
 
 class router(router_tech):
@@ -54,6 +56,44 @@ class router(router_tech):
 
         # Set the offset here
         self.half_wire = snap(self.track_wire / 2)
+        # Cached spatial index of `all_pins` (see `get_pin_index`)
+        self._pin_index = None
+        self._pin_index_ids = None
+
+
+    # `blockages` and `vias` are `shape_list`s: ordered like the plain lists
+    # they replace, plus a spatial index for overlap queries. Assigning a
+    # plain list wraps it.
+    @property
+    def blockages(self):
+        return self._blockages
+
+    @blockages.setter
+    def blockages(self, shapes):
+        self._blockages = shapes if isinstance(shapes, shape_list) else shape_list(shapes)
+
+    @property
+    def vias(self):
+        return self._vias
+
+    @vias.setter
+    def vias(self, shapes):
+        self._vias = shapes if isinstance(shapes, shape_list) else shape_list(shapes)
+
+
+    def get_pin_index(self):
+        """
+        Return `(index, order)` for `all_pins`: a `shape_list` of the pins and
+        each pin's position in the set's iteration order (by id). Rebuilt
+        whenever the set's members change.
+        """
+        ids = frozenset(map(id, self.all_pins))
+        if self._pin_index is None or ids != self._pin_index_ids:
+            pins = list(self.all_pins)
+            self._pin_index = shape_list(pins)
+            self._pin_index_order = {id(pin): i for i, pin in enumerate(pins)}
+            self._pin_index_ids = ids
+        return self._pin_index, self._pin_index_order
 
 
     def prepare_gds_reader(self):
@@ -73,6 +113,9 @@ class router(router_tech):
         aligned by the merger.
         """
 
+        if isinstance(shape_list, _shape_list_type):
+            self.merge_shapes_indexed(merger, shape_list)
+            return
         merger_core = merger.get_core()
         for shape in list(shape_list):
             shape_core = shape.get_core()
@@ -85,6 +128,65 @@ class router(router_tech):
                 merger.bbox([shape])
                 merger_core.bbox([shape_core])
                 shape_list.remove(shape)
+
+
+    def merge_shapes_indexed(self, merger, shapes):
+        """
+        `merge_shapes` for a `shape_list`, with the same result: the shapes
+        are visited in list order against the growing merger, and each match
+        removes the first equal shape from the list (`list.remove`). Only the
+        shapes whose rect may overlap the merger's core are visited; the
+        others can neither be contained by it nor align with it.
+        """
+        import heapq
+        merger_core = merger.get_core()
+        # Shapes of the list at the start, by seq (the snapshot of the loop)
+        end = shapes._next
+        removed = {}    # seq -> shape removed from the list during this merge
+        seen = set()
+        heap = []
+
+        def collect(after):
+            (ll, ur) = merger_core.rect
+            for seq in shapes.query_seqs(ll.x, ll.y, ur.x, ur.y):
+                if after < seq < end and seq not in seen:
+                    seen.add(seq)
+                    heapq.heappush(heap, seq)
+            for seq in removed:
+                if after < seq < end and seq not in seen:
+                    seen.add(seq)
+                    heapq.heappush(heap, seq)
+
+        collect(-1)
+        while heap:
+            seq = heapq.heappop(heap)
+            shape = shapes.get(seq)
+            if shape is None:
+                shape = removed[seq]
+            shape_core = shape.get_core()
+            if merger_core.contains(shape_core):
+                first = shapes.first_equal(shape)
+                removed[first] = shapes._drop(first)
+            elif merger_core.aligns(shape_core):
+                merger.bbox([shape])
+                merger_core.bbox([shape_core])
+                first = shapes.first_equal(shape)
+                removed[first] = shapes._drop(first)
+                # The merger grew: shapes later in the list may match now
+                collect(seq)
+
+
+    def core_contained_by_indexed(self, shape, shapes):
+        """
+        `shape.core_contained_by_any(shapes)` for a `shape_list` whose
+        members' cores lie inside their rects.
+        """
+        core = shape.get_core()
+        (ll, ur) = core.rect
+        for other in shapes.query(ll.x, ll.y, ur.x, ur.y):
+            if other.get_core().contains(core):
+                return True
+        return False
 
 
     def find_pins(self, pin_name):
@@ -136,8 +238,8 @@ class router(router_tech):
                 new_shape = self.inflate_shape(new_shape)
                 # Skip this blockage if it's contained by a pin or an existing
                 # blockage
-                if new_shape.core_contained_by_any(self.all_pins) or \
-                   new_shape.core_contained_by_any(self.blockages):
+                if self.core_contained_by_indexed(new_shape, self.get_pin_index()[0]) or \
+                   self.core_contained_by_indexed(new_shape, self.blockages):
                     continue
                 # Merge previous blockages into this one if possible
                 self.merge_shapes(new_shape, self.blockages)
@@ -169,7 +271,9 @@ class router(router_tech):
             rect = [ll, ur]
             new_shape = graph_shape("via", rect, valid_lpp)
             # Skip this via if it's contained by an existing via blockage
-            if new_shape.contained_by_any(self.vias):
+            (sll, sur) = new_shape.rect
+            if any(via.contains(new_shape)
+                   for via in self.vias.query(sll.x, sll.y, sur.x, sur.y)):
                 continue
             self.vias.append(self.inflate_shape(new_shape))
 
@@ -177,15 +281,30 @@ class router(router_tech):
     def convert_vias(self):
         """ Convert vias that overlap a pin. """
 
+        # Same result as checking every pin in `all_pins` order for every via:
+        # only the pins whose rect overlaps the via core can match, and the
+        # first of those in set order wins.
+        pin_index, pin_order = self.get_pin_index()
+        last_pin = None
+        for pin in self.all_pins:
+            last_pin = pin
         for via in self.vias:
             via_core = via.get_core()
-            for pin in self.all_pins:
+            (ll, ur) = via_core.rect
+            match = None
+            for pin in pin_index.query(ll.x, ll.y, ur.x, ur.y):
+                if match is not None and pin_order[id(pin)] > pin_order[id(match)]:
+                    continue
                 pin_core = pin.get_core()
                 via_core.lpp = pin_core.lpp
-                # If the via overlaps a pin, change its name
                 if via_core.overlaps(pin_core):
-                    via.rename(pin.name)
-                    break
+                    match = pin
+            if match is not None:
+                # The original loop leaves the core on the matching pin's lpp
+                via_core.lpp = match.get_core().lpp
+                via.rename(match.name)
+            elif last_pin is not None:
+                via_core.lpp = last_pin.get_core().lpp
 
 
     def convert_blockages(self):
@@ -193,25 +312,31 @@ class router(router_tech):
 
         # NOTE: You need to run `convert_vias()` before since a blockage may
         # be connected to a pin through a via.
+        # Same result as the loops over all pins (in set order) and all vias
+        # (in list order) for each blockage; only the shapes near the blockage
+        # are checked.
+        pin_index, pin_order = self.get_pin_index()
+        pin_vias = shape_list(via for via in self.vias if via.name != "via")
+        via_order = {id(via): i for i, via in enumerate(pin_vias)}
         for blockage in self.blockages:
             blockage_core = blockage.get_core()
-            for pin in self.all_pins:
-                pin_core = pin.get_core()
-                # If the blockage overlaps a pin, change its name
-                if blockage_core.overlaps(pin_core):
-                    blockage.rename(pin.name)
-                    break
-            else:
-                for via in self.vias:
-                    # Skip if this via isn't connected to a pin
-                    if via.name == "via":
+            (ll, ur) = blockage_core.rect
+            match = None
+            for pin in pin_index.query(ll.x, ll.y, ur.x, ur.y):
+                if match is not None and pin_order[id(pin)] > pin_order[id(match)]:
+                    continue
+                if blockage_core.overlaps(pin.get_core()):
+                    match = pin
+            if match is None:
+                for via in pin_vias.query(ll.x, ll.y, ur.x, ur.y):
+                    if match is not None and via_order[id(via)] > via_order[id(match)]:
                         continue
                     via_core = via.get_core()
                     via_core.lpp = blockage_core.lpp
-                    # If the blockage overlaps a pin via, change its name
                     if blockage_core.overlaps(via_core):
-                        blockage.rename(via.name)
-                        break
+                        match = via
+            if match is not None:
+                blockage.rename(match.name)
 
 
     def inflate_shape(self, shape):

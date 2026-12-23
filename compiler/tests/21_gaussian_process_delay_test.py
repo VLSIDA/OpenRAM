@@ -67,11 +67,12 @@ class gaussian_process_delay_test(openram_test):
         # total number of inner fits: 60 inner fits per outer fold * n_splits = 180 inner fits
         # total number of outer fits: n_splits = 3
         # total number of fits: total number of inner fits + total number of outer fits = 183 fits
-        error_relative = m.nested_cross_validation(test_output,
+        error_relative = m.nested_cross_validation([test_output],
                                                    n_splits=3,
                                                    n_splits_inner=3,
                                                    n_restarts_optimizer_outer=0,
-                                                   n_restarts_optimizer_inner=0)
+                                                   n_restarts_optimizer_inner=0,
+                                                   scoring="relative_error_original")[test_output]
         error_requirement = 0.15
         debug.info(1, "Relative error {0}, required at most {1} (for {2})".format(error_relative,
                                                                                   error_requirement,

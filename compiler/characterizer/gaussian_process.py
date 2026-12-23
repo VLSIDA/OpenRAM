@@ -5,7 +5,6 @@
 # (acting for and on behalf of Oklahoma State University)
 # All rights reserved.
 #
-import inspect
 import warnings
 import numpy as np
 from sklearn.gaussian_process import GaussianProcessRegressor
@@ -108,37 +107,6 @@ def remove_duplicate_rows(features, labels):
     """Removes the rows that are identical in both the features and the label."""
     data_unique = np.unique(np.column_stack([features, labels]), axis=0)
     return data_unique[:, :-1], data_unique[:, -1]
-
-# TODO - remove the unshuffled fallback once the scikit-learn floor in requirements.txt is 1.6
-def supports_shuffled_group_k_fold():
-    """Returns whether GroupKFold can shuffle, which scikit-learn added in 1.6."""
-    from sklearn.model_selection import GroupKFold
-    return "shuffle" in inspect.signature(GroupKFold).parameters
-
-
-def create_k_fold_splitter(n_splits, grouped=True, shuffled=False, state_random=0):
-    """Returns a k-fold splitter that keeps every group within one fold when grouped."""
-    from sklearn.model_selection import GroupKFold, KFold
-    if not grouped:
-        return KFold(n_splits=n_splits,
-                     shuffle=shuffled,
-                     random_state=state_random if shuffled else None)
-    if not shuffled:
-        return GroupKFold(n_splits=n_splits)
-    if not supports_shuffled_group_k_fold():
-        import sklearn
-        debug.warning("scikit-learn {0} cannot shuffle a GroupKFold, so an unshuffled one is "
-                      "used. Raise the scikit-learn floor in requirements.txt to 1.6 to shuffle "
-                      "the groups.".format(sklearn.__version__))
-        return GroupKFold(n_splits=n_splits)
-    return GroupKFold(n_splits=n_splits, shuffle=True, random_state=state_random)
-
-
-def get_groups(features, names_input, names_column_in_no_group=("slew", "load")):
-    """Returns one group index per row, where a group is one SRAM configuration."""
-    index_config = [i for i, name in enumerate(names_input) if name not in names_column_in_no_group]
-    _, array_group = np.unique(features[:, index_config], axis=0, return_inverse=True)
-    return array_group.ravel() # ravel() flattens the array -> 1D array
 
 # loss function that considers not only the deviation but the variance as well
 def calculate_negative_log_predictive_probability(y_true, y_predicted, sigma_predicted):
@@ -247,7 +215,7 @@ class gaussian_process(regression_model):
 
     # only the Gaussian Process needs this, since the hyperparameters of the other models are
     # hardcoded and since the nlpp score needs a predictive standard deviation
-    def nested_cross_validation(self, name_column_output,
+    def nested_cross_validation(self, test_only=None,
                                 n_splits=10,
                                 n_splits_inner=10,
                                 dict_kernel_factories=kernel_factories,
@@ -259,12 +227,52 @@ class gaussian_process(regression_model):
                                 state_random_k_fold=0,
                                 state_random_k_fold_inner=1,
                                 loss_function=calculate_negative_log_predictive_probability,
-                                per="per_fold"):
+                                per="per_fold",
+                                scoring="relative_error_original"):
         """
         Estimates the error of the whole procedure instead of the error of one model. The
         inner folds select the kernel and the noise bounds on the training data of an outer
         fold, which that outer fold then scores exactly once.
         """
+        debug.check(scoring in names_scoring, "Unknown scoring {0}, use one of {1}.".format(scoring, names_scoring))
+        if isinstance(test_only, str):
+            test_only = [test_only]
+        if test_only is None:
+            test_only = [name for name in get_data_names(data_path) if name in names_column_output]
+
+        model_scores = {}
+        for name_column_output in test_only:
+            model_scores[name_column_output] = self.nested_cross_validation_output(
+                name_column_output,
+                n_splits=n_splits,
+                n_splits_inner=n_splits_inner,
+                dict_kernel_factories=dict_kernel_factories,
+                list_bounds_sigma_n=list_bounds_sigma_n,
+                n_restarts_optimizer_outer=n_restarts_optimizer_outer,
+                n_restarts_optimizer_inner=n_restarts_optimizer_inner,
+                grouped_k_fold=grouped_k_fold,
+                shuffled_k_fold=shuffled_k_fold,
+                state_random_k_fold=state_random_k_fold,
+                state_random_k_fold_inner=state_random_k_fold_inner,
+                loss_function=loss_function,
+                per=per,
+                scoring=scoring)
+        return model_scores
+
+    def nested_cross_validation_output(self, name_column_output,
+                                       n_splits=10,
+                                       n_splits_inner=10,
+                                       dict_kernel_factories=kernel_factories,
+                                       list_bounds_sigma_n=list_bounds_sigma_n,
+                                       n_restarts_optimizer_outer=10,
+                                       n_restarts_optimizer_inner=2,
+                                       grouped_k_fold=True,
+                                       shuffled_k_fold=True,
+                                       state_random_k_fold=0,
+                                       state_random_k_fold_inner=1,
+                                       loss_function=calculate_negative_log_predictive_probability,
+                                       per="per_fold",
+                                       scoring="relative_error_original"):
         names = get_data_names(data_path)
         data = self.scaling_method.scale_data(data_path)
         index_input = [i for i, name in enumerate(names) if name not in names_column_output]
@@ -276,7 +284,7 @@ class gaussian_process(regression_model):
         groups = get_groups(features, names_input) if grouped_k_fold else None
         index_output = names.index(name_column_output)
 
-        list_error_relative, list_sigma, list_selected = [], [], []
+        list_score, list_sigma, list_selected = [], [], []
         splitter = create_k_fold_splitter(n_splits, grouped_k_fold, shuffled_k_fold,
                                           state_random_k_fold)
         splitter_inner = create_k_fold_splitter(n_splits_inner, grouped_k_fold, shuffled_k_fold,
@@ -311,30 +319,36 @@ class gaussian_process(regression_model):
                                    n_restarts_optimizer_outer)
             mean_predicted, sigma_predicted = model.predict(features[index_test], return_std=True)
 
-            # the error is reported in the original space, the sigma stays in the model space
-            y_true = np.asarray(self.scaling_method.unscale_output(labels[index_test],
-                                                                   data_path, pos=index_output))
-            y_predicted = np.asarray(self.scaling_method.unscale_output(mean_predicted,
-                                                                        data_path, pos=index_output))
-            error_relative = np.abs(y_predicted - y_true) / np.abs(y_true)
+            if scoring == "r2_scaled":
+                y_true = labels[index_test]
+                y_predicted = mean_predicted
+            else:
+                y_true = np.asarray(self.scaling_method.unscale_output(labels[index_test],
+                                                                       data_path, pos=index_output))
+                y_predicted = np.asarray(self.scaling_method.unscale_output(mean_predicted,
+                                                                            data_path, pos=index_output))
+
             if per == "per_fold":
-                list_error_relative.append(np.mean(error_relative))
+                list_score.append(calculate_score(y_true, y_predicted, scoring))
                 list_sigma.append(np.mean(sigma_predicted))
             else:
-                list_error_relative.extend(error_relative)
+                debug.check(scoring == "relative_error_original", "per_sample needs a score per point.")
+                list_score.extend(np.abs(y_predicted - y_true) / np.abs(y_true))
                 list_sigma.extend(sigma_predicted)
             list_selected.append((name_kernel_optimal, bounds_optimal))
 
-        debug.info(1, "{0}: {1}-fold relative error {2:.2f} % +- {3:.2f} %, sigma {4:.4f}".format(
-            name_column_output, n_splits, np.mean(list_error_relative) * 100,
-            np.std(list_error_relative) * 100, np.mean(list_sigma)))
+        debug.info(1, "{0}: {1}-fold {2} {3:.4f} +- {4:.4f}, sigma {5:.4f}".format(
+            name_column_output, n_splits, scoring, np.mean(list_score),
+            np.std(list_score), np.mean(list_sigma)))
         debug.info(1, "{0}: selected {1}".format(name_column_output, list_selected))
-        return np.mean(list_error_relative)
+        return np.mean(list_score)
 
     # override the cross_validation to write a warning
     # -> use nested_cross_validation instead
-    def cross_validation(self, test_only=None):
+    def cross_validation(self, test_only=None, n_splits=10, grouped=False, shuffled=False, state_random=0,
+                         scoring="r2_scaled"):
         """Warns that the inherited cross validation neither selects nor preprocesses."""
-        debug.warning("cross_validation() fits an isotropic kernel on ungrouped folds without "
+        debug.warning("cross_validation() fits an isotropic kernel without "
                       "the preprocessing, use nested_cross_validation() to evaluate this model.")
-        return super().cross_validation(test_only)
+        return super().cross_validation(test_only, n_splits=n_splits, grouped=grouped, shuffled=shuffled,
+                                        state_random=state_random, scoring=scoring)

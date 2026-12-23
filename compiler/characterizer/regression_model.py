@@ -177,22 +177,25 @@ class regression_model(simulation):
             output_num+=1
 
 
-    # FIXME - cross_val_score() splits rows no matter what. It does not preserve configurations
-    # so that a single configuration can be split across training and test data which results in
-    # an optimistic score, because the model was already trained on that configuration with
-    # another load and slew
-    # -> grouping the folds by configuration (see gaussian_process.get_groups) is needed here too
-    def cross_validation(self, test_only=None):
+    # TODO - grouping the folds by configuration (grouped=True) and shuffling (shuffled=True) would
+    # return an honest score. Since the former version was non-grouped and non-shuffled the
+    # default parameters were set accordingly. Consider changing the default parameters.
+    def cross_validation(self, test_only=None, n_splits=10, grouped=False, shuffled=False, state_random=0,
+                         scoring="r2_scaled"):
         """Wrapper for sklean cross validation function for OpenRAM regression models.
            Returns the mean accuracy for each model/output."""
 
         from sklearn.model_selection import cross_val_score
+        debug.check(scoring in names_scoring, "Unknown scoring method {0}, use one of {1}.".format(scoring, names_scoring)) # names_scoring is from analytical_util.py
         untrained_model = self.get_model()
 
         num_inputs = 9 #FIXME - should be defined somewhere else
-        self.output_names = get_data_names(data_path)[num_inputs:]
+        names = get_data_names(data_path)
+        self.output_names = names[num_inputs:]
         data = self.scaling_method.scale_data(data_path)
         features, labels = data[:, :num_inputs], data[:,num_inputs:]
+        groups = get_groups(features, names[:num_inputs]) if grouped else None
+        splitter = create_k_fold_splitter(n_splits, grouped, shuffled, state_random)
 
         models = {}
         debug.info(1, "Output name, mean_accuracy, std_dev")
@@ -204,11 +207,23 @@ class regression_model(simulation):
         for o_name in test_outputs:
             output_num = self.output_names.index(o_name)
             output_label = labels[:,output_num]
-            scores = cross_val_score(untrained_model, features, output_label, cv=10)
+            scores = cross_val_score(untrained_model, features, output_label, cv=splitter, groups=groups, scoring=self.get_scorer(scoring, num_inputs+output_num))
             debug.info(1, "{}, {}, {}".format(o_name, scores.mean(), scores.std()))
             model_scores[o_name] = scores.mean()
 
         return model_scores
+
+    def get_scorer(self, scoring, pos):
+        """Returns the scorer of cross_val_score(), None for the default R^2 of the estimator."""
+        if scoring == "r2_scaled":
+            return None
+
+        def scorer(estimator, features, labels):
+            y_true = np.asarray(self.scaling_method.unscale_output(list(labels), data_path, pos=pos))
+            y_predicted = np.asarray(self.scaling_method.unscale_output(list(np.ravel(estimator.predict(features))),
+                                                                        data_path, pos=pos))
+            return calculate_score(y_true, y_predicted, scoring)
+        return scorer
 
     # Fixme - only will work for sklearn regression models
     def save_model(self, model_name, model):

@@ -8,12 +8,14 @@
 import os
 import csv
 import math
+import inspect
 import numpy as np
 from abc import ABC, abstractmethod
 from openram import debug
 
 
 process_transform = {'SS':0.0, 'TT': 0.5, 'FF':1.0}
+names_scoring = ("r2_scaled", "r2_original", "relative_error_original") # scores of cross validation (parameter of cross_validation() and nested_cross_validation())
 
 # FIXME - name-keyed data would enable a clean five-part separation:
 # 1) data import
@@ -400,6 +402,44 @@ class domain_knowledge_scaling(data_scaling):
         _, inverse_transform = self.get_transform(names[pos])
         return [inverse_transform(value) for value in data]
 
+def calculate_score(y_true, y_predicted, scoring):
+    """Returns the coefficient of determination or the mean relative error of the predictions."""
+    debug.check(scoring in names_scoring, "Unknown scoring {0}, use one of {1}.".format(scoring, names_scoring))
+    if scoring == "relative_error_original":
+        return np.mean(np.abs(y_predicted - y_true) / np.abs(y_true))
+    return 1 - np.sum((y_true - y_predicted)**2) / np.sum((y_true - np.mean(y_true))**2)
+
+
+# TODO - remove the unshuffled fallback once the scikit-learn floor in requirements.txt is 1.6
+def supports_shuffled_group_k_fold():
+    """Returns whether GroupKFold can shuffle, which scikit-learn added in 1.6."""
+    from sklearn.model_selection import GroupKFold
+    return "shuffle" in inspect.signature(GroupKFold).parameters
+
+
+def create_k_fold_splitter(n_splits, grouped=True, shuffled=False, state_random=0):
+    """Returns a k-fold splitter that keeps every group within one fold when grouped."""
+    from sklearn.model_selection import GroupKFold, KFold
+    if not grouped:
+        return KFold(n_splits=n_splits,
+                     shuffle=shuffled,
+                     random_state=state_random if shuffled else None)
+    if not shuffled:
+        return GroupKFold(n_splits=n_splits)
+    if not supports_shuffled_group_k_fold():
+        import sklearn
+        debug.warning("scikit-learn {0} cannot shuffle a GroupKFold, so an unshuffled one is "
+                      "used. Raise the scikit-learn floor in requirements.txt to 1.6 to shuffle "
+                      "the groups.".format(sklearn.__version__))
+        return GroupKFold(n_splits=n_splits)
+    return GroupKFold(n_splits=n_splits, shuffle=True, random_state=state_random)
+
+
+def get_groups(features, names_input, names_column_in_no_group=("slew", "load")):
+    """Returns one group index per row, where a group is one SRAM configuration."""
+    index_config = [i for i, name in enumerate(names_input) if name not in names_column_in_no_group]
+    _, array_group = np.unique(features[:, index_config], axis=0, return_inverse=True)
+    return array_group.ravel() # ravel() flattens the array -> 1D array
 
 def abs_error(labels, preds):
     total_error = 0

@@ -79,6 +79,12 @@ class gaussian_process_delay_test(openram_test):
                                                                                   test_output))
         self.assertTrue(error_relative <= error_requirement)
 
+        # test also the accuracy of the non-nested cross_validation
+        only_test = ['rise_delay']
+        scores = m.cross_validation(only_test)
+        accuracy_requirement = 0.75
+        self.assertTrue(scores['rise_delay'] >= accuracy_requirement)
+
         openram.end_openram()
 
 

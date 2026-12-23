@@ -290,30 +290,34 @@ class gaussian_process(regression_model):
         splitter_inner = create_k_fold_splitter(n_splits_inner, grouped_k_fold, shuffled_k_fold,
                                                 state_random_k_fold_inner)
         for index_train, index_test in splitter.split(features, labels, groups=groups):
-            # the inner folds pretend that only the training data of this outer fold is known
-            groups_inner = groups[index_train] if grouped_k_fold else None
-            dict_score_inner = {}
-            for name_kernel_inner in dict_kernel_factories.keys():
-                for bounds_inner in list_bounds_sigma_n:
-                    list_score_inner = []
-                    for index_train_inner, index_test_inner in \
-                            splitter_inner.split(features[index_train],
-                                                 labels[index_train],
-                                                 groups=groups_inner):
-                        # the inner indexes address the training part, not the whole data
-                        index_fit = index_train[index_train_inner]
-                        index_score = index_train[index_test_inner]
-                        model_inner = self.fit_model(features[index_fit], labels[index_fit],
-                                                     name_kernel_inner, bounds_inner,
-                                                     n_restarts_optimizer_inner)
-                        mean_inner, sigma_inner = model_inner.predict(features[index_score],
-                                                                      return_std=True)
-                        loss_inner = loss_function(labels[index_score], mean_inner, sigma_inner)
-                        # a lower loss is a higher score
-                        list_score_inner.append(-np.mean(loss_inner))
-                    dict_score_inner[(name_kernel_inner, bounds_inner)] = np.mean(list_score_inner)
+            # with a single candidate there is nothing to select, so the inner folds are skipped
+            if len(dict_kernel_factories) * len(list_bounds_sigma_n) == 1:
+                name_kernel_optimal, bounds_optimal = next(iter(dict_kernel_factories)), list_bounds_sigma_n[0]
+            else:
+                # the inner folds pretend that only the training data of this outer fold is known
+                groups_inner = groups[index_train] if grouped_k_fold else None
+                dict_score_inner = {}
+                for name_kernel_inner in dict_kernel_factories.keys():
+                    for bounds_inner in list_bounds_sigma_n:
+                        list_score_inner = []
+                        for index_train_inner, index_test_inner in \
+                                splitter_inner.split(features[index_train],
+                                                     labels[index_train],
+                                                     groups=groups_inner):
+                            # the inner indexes address the training part, not the whole data
+                            index_fit = index_train[index_train_inner]
+                            index_score = index_train[index_test_inner]
+                            model_inner = self.fit_model(features[index_fit], labels[index_fit],
+                                                         name_kernel_inner, bounds_inner,
+                                                         n_restarts_optimizer_inner)
+                            mean_inner, sigma_inner = model_inner.predict(features[index_score],
+                                                                          return_std=True)
+                            loss_inner = loss_function(labels[index_score], mean_inner, sigma_inner)
+                            # a lower loss is a higher score
+                            list_score_inner.append(-np.mean(loss_inner))
+                        dict_score_inner[(name_kernel_inner, bounds_inner)] = np.mean(list_score_inner)
 
-            name_kernel_optimal, bounds_optimal = max(dict_score_inner, key=dict_score_inner.get)
+                name_kernel_optimal, bounds_optimal = max(dict_score_inner, key=dict_score_inner.get)
             model = self.fit_model(features[index_train], labels[index_train],
                                    name_kernel_optimal, bounds_optimal,
                                    n_restarts_optimizer_outer)
@@ -343,12 +347,18 @@ class gaussian_process(regression_model):
         debug.info(1, "{0}: selected {1}".format(name_column_output, list_selected))
         return np.mean(list_score)
 
-    # override the cross_validation to write a warning
-    # -> use nested_cross_validation instead
+    # override the cross_validation by using nested_cross_validation without an inner loop
+    # -> same preprocessing but pre-selected kernel and pre-selected bounds of sigma_n
+    # -> less runtime than nested_cross_validation
     def cross_validation(self, test_only=None, n_splits=10, grouped=False, shuffled=False, state_random=0,
                          scoring="r2_scaled"):
-        """Warns that the inherited cross validation neither selects nor preprocesses."""
-        debug.warning("cross_validation() fits an isotropic kernel without "
-                      "the preprocessing, use nested_cross_validation() to evaluate this model.")
-        return super().cross_validation(test_only, n_splits=n_splits, grouped=grouped, shuffled=shuffled,
-                                        state_random=state_random, scoring=scoring)
+        """Scores the Gaussian Process that the .lib path fits, with its preprocessing and ARD kernel."""
+        return self.nested_cross_validation(test_only,
+                                            n_splits=n_splits,
+                                            dict_kernel_factories={name_kernel: kernel_factories[name_kernel]},
+                                            list_bounds_sigma_n=[bounds_sigma_n],
+                                            n_restarts_optimizer_outer=n_restarts_optimizer,
+                                            grouped_k_fold=grouped,
+                                            shuffled_k_fold=shuffled,
+                                            state_random_k_fold=state_random,
+                                            scoring=scoring)

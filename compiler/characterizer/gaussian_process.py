@@ -9,19 +9,21 @@ import warnings
 import numpy as np
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF, ConstantKernel, WhiteKernel, Matern, RationalQuadratic, DotProduct
-from openram import debug
+from openram import debug, OPTS
 from .analytical_util import *
 from .regression_model import regression_model, data_path
 
-# the anisotropic RBF and these bounds were selected most often by the nested cross validation
-name_kernel = "RBF"
-bounds_sigma_n = (0.1, 10)
+# the anisotropic RBF was selected most often by the nested cross validation
+# and the bounds for sigma_n were chosen by +- 2 sigma bands
+dict_hyperparameters = {"freepdk45": {"name_kernel": "RBF", "bounds_sigma_n": (0.1, 10)},
+                        "scn4m_subm": {"name_kernel": "RBF", "bounds_sigma_n": (0.2, 10)},
+                        "default": {"name_kernel": "RBF", "bounds_sigma_n": (0.1, 10)}}
 # restarts are kept low to stay near the one second that the analytical models need for a characterization
 # each restart has the chance to find a better local optimum but it costs a lot of time
 n_restarts_optimizer = 0
 
 # the search space of the nested cross validation
-list_bounds_sigma_n = [(0.001, 1), (0.01, 1), (0.05, 1), (0.1, 10), (0.7, 10)]
+list_bounds_sigma_n = [(0.01, 1), (0.05, 1), (0.1, 10), (0.2, 10), (0.7, 10)]
 # the columns that a model predicts, so every other column is an input
 names_column_output = ["rise_delay", "fall_delay", "rise_slew", "fall_slew",
                        "write1_power", "write0_power", "read1_power", "read0_power",
@@ -43,6 +45,22 @@ kernel_factories = {
         + WhiteKernel(sigma_n_min * sigma_n_max, (sigma_n_min**2, sigma_n_max**2)),
 }
 
+
+def get_bounds_sigma_n():
+    """
+    Returns the sigma_n bounds of the current technology that covers the +- 2 sigma interval best
+    or the default ones for an unlisted technology.
+    """
+    return dict_hyperparameters.get(OPTS.tech_name, dict_hyperparameters["default"])["bounds_sigma_n"]
+
+def get_name_kernel():
+    """
+    Returns the kernel of the current technology or the default one if the technology is not
+    listed.
+    """
+    name_kernel = dict_hyperparameters.get(OPTS.tech_name, dict_hyperparameters["default"])["name_kernel"]
+    debug.check(name_kernel in kernel_factories, "Unknown kernel {0}, use one of {1}.".format(name_kernel, list(kernel_factories)))
+    return name_kernel
 
 # only relevant for categorize_columns()
 def all_entries_approximately_equal(values, tolerance_absolute=1e-10):
@@ -152,8 +170,8 @@ class gaussian_process(regression_model):
         Returns an unfitted regressor with one length scale per input. The default is
         isotropic, since the base class calls this without the number of inputs.
         """
-        sigma_n_min, sigma_n_max = bounds_sigma_n
-        kernel = kernel_factories[name_kernel](num_inputs, sigma_n_min, sigma_n_max)
+        sigma_n_min, sigma_n_max = get_bounds_sigma_n()
+        kernel = kernel_factories[get_name_kernel()](num_inputs, sigma_n_min, sigma_n_max)
         return GaussianProcessRegressor(kernel=kernel,
                                         normalize_y=False,
                                         n_restarts_optimizer=n_restarts_optimizer,
@@ -165,12 +183,17 @@ class gaussian_process(regression_model):
 
     # fitting the model without predicting anything
     # store information about mean etc. as well
-    def fit_model(self, features, labels, name_kernel=name_kernel,
-                  bounds_sigma_n=bounds_sigma_n, n_restarts=n_restarts_optimizer):
+    def fit_model(self, features, labels, name_kernel=None,
+                  bounds_sigma_n=None, n_restarts=n_restarts_optimizer):
         """
         Fits one Gaussian Process. The columns without an effect are dropped, the duplicated
         rows are removed and the output is centered, all derived from the training data only.
         """
+        if bounds_sigma_n is None:
+            bounds_sigma_n = get_bounds_sigma_n()
+        if name_kernel is None:
+            name_kernel = get_name_kernel()
+
         # preprocessing
         # - by removing columns that have no effect
         # - by deleting duplicated rows
@@ -353,10 +376,11 @@ class gaussian_process(regression_model):
     def cross_validation(self, test_only=None, n_splits=10, grouped=False, shuffled=False, state_random=0,
                          scoring="r2_scaled"):
         """Scores the Gaussian Process that the .lib path fits, with its preprocessing and ARD kernel."""
+        name_kernel = get_name_kernel()
         return self.nested_cross_validation(test_only,
                                             n_splits=n_splits,
                                             dict_kernel_factories={name_kernel: kernel_factories[name_kernel]},
-                                            list_bounds_sigma_n=[bounds_sigma_n],
+                                            list_bounds_sigma_n=[get_bounds_sigma_n()],
                                             n_restarts_optimizer_outer=n_restarts_optimizer,
                                             grouped_k_fold=grouped,
                                             shuffled_k_fold=shuffled,

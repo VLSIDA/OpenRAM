@@ -5,13 +5,14 @@
 # (acting for and on behalf of Oklahoma State University)
 # All rights reserved.
 #
+import inspect
 import warnings
 import numpy as np
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF, ConstantKernel, WhiteKernel, Matern, RationalQuadratic, DotProduct
 from openram import debug
 from .analytical_util import *
-from .regression_model import regression_model
+from .regression_model import regression_model, data_path
 
 # the anisotropic RBF and these bounds were selected most often by the nested cross validation
 name_kernel = "RBF"
@@ -19,6 +20,13 @@ bounds_sigma_n = (0.1, 10)
 # restarts are kept low to stay near the one second that the analytical models need for a characterization
 # each restart has the chance to find a better local optimum but it costs a lot of time
 n_restarts_optimizer = 0
+
+# the search space of the nested cross validation
+list_bounds_sigma_n = [(0.001, 1), (0.01, 1), (0.05, 1), (0.1, 10), (0.7, 10)]
+# the columns that a model predicts, so every other column is an input
+names_column_output = ["rise_delay", "fall_delay", "rise_slew", "fall_slew",
+                       "write1_power", "write0_power", "read1_power", "read0_power",
+                       "leakage_power"]
 
 # the noise level is a variance, so the geometric mean of its bounds is sigma_n_min*sigma_n_max
 kernel_factories = {
@@ -58,7 +66,7 @@ def categorize_columns(features, labels, tolerance_absolute=1e-10):
         index_other = [i for i in range(n_columns) if i != index_column]
         if index_other:
             _, array_group = np.unique(features[:, index_other], axis=0, return_inverse=True)
-            array_group = np.asarray(array_group).ravel()
+            array_group = array_group.ravel()
         else:
             array_group = np.zeros(len(labels), dtype=int)
         list_is_in_group = [array_group == i for i in range(int(np.max(array_group)) + 1)]
@@ -100,6 +108,44 @@ def remove_duplicate_rows(features, labels):
     """Removes the rows that are identical in both the features and the label."""
     data_unique = np.unique(np.column_stack([features, labels]), axis=0)
     return data_unique[:, :-1], data_unique[:, -1]
+
+# TODO - remove the unshuffled fallback once the scikit-learn floor in requirements.txt is 1.6
+def supports_shuffled_group_k_fold():
+    """Returns whether GroupKFold can shuffle, which scikit-learn added in 1.6."""
+    from sklearn.model_selection import GroupKFold
+    return "shuffle" in inspect.signature(GroupKFold).parameters
+
+
+def create_k_fold_splitter(n_splits, grouped=True, shuffled=False, state_random=0):
+    """Returns a k-fold splitter that keeps every group within one fold when grouped."""
+    from sklearn.model_selection import GroupKFold, KFold
+    if not grouped:
+        return KFold(n_splits=n_splits,
+                     shuffle=shuffled,
+                     random_state=state_random if shuffled else None)
+    if not shuffled:
+        return GroupKFold(n_splits=n_splits)
+    if not supports_shuffled_group_k_fold():
+        import sklearn
+        debug.warning("scikit-learn {0} cannot shuffle a GroupKFold, so an unshuffled one is "
+                      "used. Raise the scikit-learn floor in requirements.txt to 1.6 to shuffle "
+                      "the groups.".format(sklearn.__version__))
+        return GroupKFold(n_splits=n_splits)
+    return GroupKFold(n_splits=n_splits, shuffle=True, random_state=state_random)
+
+
+def get_groups(features, names_input, names_column_in_no_group=("slew", "load")):
+    """Returns one group index per row, where a group is one SRAM configuration."""
+    index_config = [i for i, name in enumerate(names_input) if name not in names_column_in_no_group]
+    _, array_group = np.unique(features[:, index_config], axis=0, return_inverse=True)
+    return array_group.ravel() # ravel() flattens the array -> 1D array
+
+# loss function that considers not only the deviation but the variance as well
+def calculate_negative_log_predictive_probability(y_true, y_predicted, sigma_predicted):
+    """Returns the negative log predictive probability of every point (Rasmussen eq. 2.34)."""
+    variance = sigma_predicted ** 2
+    return 0.5 * np.log(variance) + (y_true - y_predicted)**2 / (2 * variance) \
+           + 0.5 * np.log(2 * np.pi)
 
 
 # no implementation of score() because it is never called in the current codebase
@@ -145,28 +191,42 @@ class gaussian_process(regression_model):
                                         n_restarts_optimizer=n_restarts_optimizer,
                                         random_state=0)
 
+    def generate_model(self, features, labels):
+        """Supervised training of one Gaussian Process with the selected kernel."""
+        return self.fit_model(features, labels)
+
     # fitting the model without predicting anything
     # store information about mean etc. as well
-    def generate_model(self, features, labels):
+    def fit_model(self, features, labels, name_kernel=name_kernel,
+                  bounds_sigma_n=bounds_sigma_n, n_restarts=n_restarts_optimizer):
         """
-        Supervised training of one Gaussian Process. The columns without an effect are
-        dropped, the duplicated rows are removed and the output is centered, all of which
-        is derived from the training data only.
+        Fits one Gaussian Process. The columns without an effect are dropped, the duplicated
+        rows are removed and the output is centered, all derived from the training data only.
         """
         # preprocessing
+        # - by removing columns that have no effect
+        # - by deleting duplicated rows
+        # - note: transformation is done one level up in train_models() of regression_model.py
+        #         the inverse is applied in get_predictions() of regression_model.py
+        #         the transformation rules are placed in analytical_util.py
         num_inputs_original = features.shape[1]
         index_columns = get_index_columns_to_keep(features, labels)
         num_inputs = len(index_columns)
         debug.check(num_inputs > 0, "No input of the training data has an effect.")
         features, labels = remove_duplicate_rows(features[:, index_columns], labels)
         debug.info(2, "Fitting {0} samples with {1} of {2} inputs".format(len(labels),
-                                                                          num_inputs,
-                                                                          num_inputs_original))
+                                                                         num_inputs,
+                                                                         num_inputs_original))
 
+        # calculate values for standardization, centering, and calculating the predicted values
         mean_X, std_X = features.mean(axis=0), features.std(axis=0)
         mean_y = labels.mean()
 
-        regressor = self.get_model(num_inputs)
+        kernel = kernel_factories[name_kernel](num_inputs, *bounds_sigma_n)
+        regressor = GaussianProcessRegressor(kernel=kernel,
+                                             normalize_y=False,
+                                             n_restarts_optimizer=n_restarts,
+                                             random_state=0)
         with warnings.catch_warnings(record=True) as list_warning:
             warnings.simplefilter("always")
             regressor.fit((features - mean_X) / std_X, labels - mean_y)
@@ -174,6 +234,7 @@ class gaussian_process(regression_model):
             debug.info(2, "{0}: {1}".format(warning_fit.category.__name__, warning_fit.message))
 
         return fitted_gaussian_process(regressor, index_columns, mean_X, std_X, mean_y)
+
 
     def model_prediction(self, model, features):
         """Have the model predict the mean of the output."""
@@ -183,3 +244,97 @@ class gaussian_process(regression_model):
         """Have the model predict the standard deviation, in the space it was fitted in."""
         _, sigma_predicted = model.predict(features, return_std=True)
         return sigma_predicted
+
+    # only the Gaussian Process needs this, since the hyperparameters of the other models are
+    # hardcoded and since the nlpp score needs a predictive standard deviation
+    def nested_cross_validation(self, name_column_output,
+                                n_splits=10,
+                                n_splits_inner=10,
+                                dict_kernel_factories=kernel_factories,
+                                list_bounds_sigma_n=list_bounds_sigma_n,
+                                n_restarts_optimizer_outer=10,
+                                n_restarts_optimizer_inner=2,
+                                grouped_k_fold=True,
+                                shuffled_k_fold=True,
+                                state_random_k_fold=0,
+                                state_random_k_fold_inner=1,
+                                loss_function=calculate_negative_log_predictive_probability,
+                                per="per_fold"):
+        """
+        Estimates the error of the whole procedure instead of the error of one model. The
+        inner folds select the kernel and the noise bounds on the training data of an outer
+        fold, which that outer fold then scores exactly once.
+        """
+        names = get_data_names(data_path)
+        data = self.scaling_method.scale_data(data_path)
+        index_input = [i for i, name in enumerate(names) if name not in names_column_output]
+        names_input = [names[i] for i in index_input]
+        features = data[:, index_input]
+        labels = data[:, names.index(name_column_output)]
+
+        # a configuration must never be split across folds
+        groups = get_groups(features, names_input) if grouped_k_fold else None
+        index_output = names.index(name_column_output)
+
+        list_error_relative, list_sigma, list_selected = [], [], []
+        splitter = create_k_fold_splitter(n_splits, grouped_k_fold, shuffled_k_fold,
+                                          state_random_k_fold)
+        splitter_inner = create_k_fold_splitter(n_splits_inner, grouped_k_fold, shuffled_k_fold,
+                                                state_random_k_fold_inner)
+        for index_train, index_test in splitter.split(features, labels, groups=groups):
+            # the inner folds pretend that only the training data of this outer fold is known
+            groups_inner = groups[index_train] if grouped_k_fold else None
+            dict_score_inner = {}
+            for name_kernel_inner in dict_kernel_factories.keys():
+                for bounds_inner in list_bounds_sigma_n:
+                    list_score_inner = []
+                    for index_train_inner, index_test_inner in \
+                            splitter_inner.split(features[index_train],
+                                                 labels[index_train],
+                                                 groups=groups_inner):
+                        # the inner indexes address the training part, not the whole data
+                        index_fit = index_train[index_train_inner]
+                        index_score = index_train[index_test_inner]
+                        model_inner = self.fit_model(features[index_fit], labels[index_fit],
+                                                     name_kernel_inner, bounds_inner,
+                                                     n_restarts_optimizer_inner)
+                        mean_inner, sigma_inner = model_inner.predict(features[index_score],
+                                                                      return_std=True)
+                        loss_inner = loss_function(labels[index_score], mean_inner, sigma_inner)
+                        # a lower loss is a higher score
+                        list_score_inner.append(-np.mean(loss_inner))
+                    dict_score_inner[(name_kernel_inner, bounds_inner)] = np.mean(list_score_inner)
+
+            name_kernel_optimal, bounds_optimal = max(dict_score_inner, key=dict_score_inner.get)
+            model = self.fit_model(features[index_train], labels[index_train],
+                                   name_kernel_optimal, bounds_optimal,
+                                   n_restarts_optimizer_outer)
+            mean_predicted, sigma_predicted = model.predict(features[index_test], return_std=True)
+
+            # the error is reported in the original space, the sigma stays in the model space
+            y_true = np.asarray(self.scaling_method.unscale_output(labels[index_test],
+                                                                   data_path, pos=index_output))
+            y_predicted = np.asarray(self.scaling_method.unscale_output(mean_predicted,
+                                                                        data_path, pos=index_output))
+            error_relative = np.abs(y_predicted - y_true) / np.abs(y_true)
+            if per == "per_fold":
+                list_error_relative.append(np.mean(error_relative))
+                list_sigma.append(np.mean(sigma_predicted))
+            else:
+                list_error_relative.extend(error_relative)
+                list_sigma.extend(sigma_predicted)
+            list_selected.append((name_kernel_optimal, bounds_optimal))
+
+        debug.info(1, "{0}: {1}-fold relative error {2:.2f} % +- {3:.2f} %, sigma {4:.4f}".format(
+            name_column_output, n_splits, np.mean(list_error_relative) * 100,
+            np.std(list_error_relative) * 100, np.mean(list_sigma)))
+        debug.info(1, "{0}: selected {1}".format(name_column_output, list_selected))
+        return np.mean(list_error_relative)
+
+    # override the cross_validation to write a warning
+    # -> use nested_cross_validation instead
+    def cross_validation(self, test_only=None):
+        """Warns that the inherited cross validation neither selects nor preprocesses."""
+        debug.warning("cross_validation() fits an isotropic kernel on ungrouped folds without "
+                      "the preprocessing, use nested_cross_validation() to evaluate this model.")
+        return super().cross_validation(test_only)

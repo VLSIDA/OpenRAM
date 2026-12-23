@@ -177,6 +177,11 @@ class regression_model(simulation):
             output_num+=1
 
 
+    # FIXME - cross_val_score() splits rows no matter what. It does not preserve configurations
+    # so that a single configuration can be split across training and test data which results in
+    # an optimistic score, because the model was already trained on that configuration with
+    # another load and slew
+    # -> grouping the folds by configuration (see gaussian_process.get_groups) is needed here too
     def cross_validation(self, test_only=None):
         """Wrapper for sklean cross validation function for OpenRAM regression models.
            Returns the mean accuracy for each model/output."""

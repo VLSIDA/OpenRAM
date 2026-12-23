@@ -15,7 +15,7 @@ from openram import debug
 
 process_transform = {'SS':0.0, 'TT': 0.5, 'FF':1.0}
 
-#FIXME - name-keyed data would enable a clean five-part separation:
+# FIXME - name-keyed data would enable a clean five-part separation:
 # 1) data import
 # 2) feature selection (dropping constant columns and removing duplicated rows)
 # 3) transformation and inverse transformation per column

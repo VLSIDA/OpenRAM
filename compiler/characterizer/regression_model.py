@@ -45,6 +45,8 @@ data_path = data_dir + '/' + data_file
 
 class regression_model(simulation):
     # Min/max scaling is the historical behaviour of every model
+    scaling_method = minmax_scaling() # each instance gets the default scaling method even without init
+
     def __init__(self, sram, spfile, corner, scaling_method=minmax_scaling()):
         super().__init__(sram, spfile, corner)
         self.set_corner(corner)

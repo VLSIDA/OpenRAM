@@ -648,6 +648,8 @@ class lib:
                 from .neural_network import neural_network as model
             elif model_name_lc == "cacti":
                 from .cacti import cacti as model
+            elif model_name_lc == "gaussian_process":
+                from .gaussian_process import gaussian_process as model
             else:
                 debug.error("{} model not recognized. See options.py for available models.".format(OPTS.model_name))
 

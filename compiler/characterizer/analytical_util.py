@@ -9,10 +9,39 @@ import os
 import csv
 import math
 import numpy as np
+from abc import ABC, abstractmethod
 from openram import debug
 
 
 process_transform = {'SS':0.0, 'TT': 0.5, 'FF':1.0}
+
+#FIXME - name-keyed data would enable a clean five-part separation:
+# 1) data import
+# 2) feature selection (dropping constant columns and removing duplicated rows)
+# 3) transformation and inverse transformation per column
+# 4) normalization of the input
+# 5) centering the output (this function would need to return the mean)
+# would solve these problems:
+# -> positional inputs and outputs with a hardcoded num_inputs = 9 (see FIXME in regression_model.py)
+# -> allows unscaling data for standard deviations
+# -> no hidden log2 transformation for num_words in minmax-scaling
+# -> better cross validation (input normalization only with the help of the training data set)
+
+# num_words has no entry since get_data() and get_lib_values() already log2 it
+domain_knowledge_transform = {"word_size": (np.log2, np.exp2),
+                              "words_per_row": (np.log2, np.exp2),
+                              "local_array_size": (lambda x: np.log2(x + 1), lambda y: np.exp2(y) - 1),
+                              "slew": (np.log2, np.exp2),
+                              "load": (np.log2, np.exp2),
+                              "rise_delay": (np.log2, np.exp2),
+                              "fall_delay": (np.log2, np.exp2),
+                              "rise_slew": (np.log2, np.exp2),
+                              "fall_slew": (np.log2, np.exp2),
+                              "write1_power": (np.log2, np.exp2),
+                              "write0_power": (np.log2, np.exp2),
+                              "read1_power": (np.log2, np.exp2),
+                              "read0_power": (np.log2, np.exp2),
+                              "leakage_power": (np.log2, np.exp2)}
 
 def get_data_names(file_name, exclude_area=True):
     """
@@ -302,6 +331,75 @@ def unscale_data(data, file_path, pos=None):
         unscaled_data.append(unscaled_val)
 
     return unscaled_data
+
+class data_scaling(ABC):
+    """Interface for the scaling applied to the data of a regression model."""
+    @abstractmethod
+    def scale_data(self, file_path):
+        return None
+
+    @abstractmethod
+    def scale_input(self, point, file_path):
+        return None
+
+    @abstractmethod
+    def unscale_output(self, data, file_path, pos=None):
+        return None
+
+
+class minmax_scaling(data_scaling):
+    """Scales every feature to [0, 1] using the max/min of the data set."""
+    def scale_data(self, file_path):
+        return get_scaled_data(file_path)
+
+    def scale_input(self, point, file_path):
+        return scale_input_datapoint(point, file_path)
+
+    def unscale_output(self, data, file_path, pos=None):
+        return unscale_data(data, file_path, pos=pos)
+
+
+class no_scaling(data_scaling):
+    """Passes the data through unchanged for a model that scales it itself."""
+    def scale_data(self, file_path):
+        return np.asarray(get_data(file_path)).transpose()
+
+    def scale_input(self, point, file_path):
+        return point
+
+    def unscale_output(self, data, file_path, pos=None):
+        return data
+
+
+class domain_knowledge_scaling(data_scaling):
+    """Transforms every column that spans powers of two into the log2 space."""
+    def get_transform(self, name):
+        """Returns the transform and its inverse, the identity for an unlisted column."""
+        return domain_knowledge_transform.get(name, (lambda value: value, lambda value: value))
+
+    def scale_data(self, file_path):
+        names = get_data_names(file_path)
+        scaled_data = []
+        for name, feature_list in zip(names, get_data(file_path)):
+            transform, _ = self.get_transform(name)
+            scaled_data.append(transform(np.asarray(feature_list)))
+        return np.asarray(scaled_data).transpose()
+
+    def scale_input(self, point, file_path):
+        names = get_data_names(file_path)
+        scaled_point = []
+        for name, feature in zip(names, point):
+            transform, _ = self.get_transform(name)
+            scaled_point.append(transform(feature))
+        return scaled_point
+
+    def unscale_output(self, data, file_path, pos=None):
+        names = get_data_names(file_path)
+        if pos is None:
+            pos = len(names) - 1
+        _, inverse_transform = self.get_transform(names[pos])
+        return [inverse_transform(value) for value in data]
+
 
 def abs_error(labels, preds):
     total_error = 0

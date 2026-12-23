@@ -44,10 +44,11 @@ else:
 data_path = data_dir + '/' + data_file
 
 class regression_model(simulation):
-
-    def __init__(self, sram, spfile, corner):
+    # Min/max scaling is the historical behaviour of every model
+    def __init__(self, sram, spfile, corner, scaling_method=minmax_scaling()):
         super().__init__(sram, spfile, corner)
         self.set_corner(corner)
+        self.scaling_method = scaling_method
 
     def get_lib_values(self, load_slews):
         """
@@ -116,8 +117,8 @@ class regression_model(simulation):
         Generate a model and prediction for LIB output
         """
 
-        #Scaled the inputs using first data file as a reference
-        scaled_inputs = np.asarray([scale_input_datapoint(model_inputs, data_path)])
+        # Scaled the inputs using first data file as a reference
+        scaled_inputs = np.asarray([self.scaling_method.scale_input(model_inputs, data_path)])
 
         predictions = {}
         out_pos = 0
@@ -125,18 +126,28 @@ class regression_model(simulation):
             m = models[dname]
 
             scaled_pred = self.model_prediction(m, scaled_inputs)
-            pred = unscale_data(scaled_pred.tolist(), data_path, pos=self.num_inputs+out_pos)
+            pred = self.scaling_method.unscale_output(scaled_pred.tolist(), data_path, pos=self.num_inputs+out_pos)
             debug.info(2,"Unscaled Prediction = {}".format(pred))
+            # The LIB format has no field for an uncertainty, so it is only reported
+            scaled_std = self.model_prediction_std(m, scaled_inputs)
+            if scaled_std is not None:
+                debug.info(1, "{} = {} with sigma = {}".format(dname, pred[0], scaled_std[0]))
             predictions[dname] = pred[0]
             out_pos+=1
         return predictions
+
+    def model_prediction_std(self, model, features):
+        """
+        Optional predictive standard deviation, None if the model has no uncertainty
+        """
+        return None
 
     def train_models(self):
         """
         Generate and return models
         """
         self.output_names = get_data_names(data_path)[self.num_inputs:]
-        data = get_scaled_data(data_path)
+        data = self.scaling_method.scale_data(data_path)
         features, labels = data[:, :self.num_inputs], data[:,self.num_inputs:]
 
         output_num = 0
@@ -152,7 +163,7 @@ class regression_model(simulation):
     def score_model(self):
         num_inputs = 9 #FIXME - should be defined somewhere else
         self.output_names = get_data_names(data_path)[num_inputs:]
-        data = get_scaled_data(data_path)
+        data = self.scaling_method.scale_data(data_path)
         features, labels = data[:, :num_inputs], data[:,num_inputs:]
 
         output_num = 0
@@ -175,7 +186,7 @@ class regression_model(simulation):
 
         num_inputs = 9 #FIXME - should be defined somewhere else
         self.output_names = get_data_names(data_path)[num_inputs:]
-        data = get_scaled_data(data_path)
+        data = self.scaling_method.scale_data(data_path)
         features, labels = data[:, :num_inputs], data[:,num_inputs:]
 
         models = {}

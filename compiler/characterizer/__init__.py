@@ -13,6 +13,7 @@ from .delay import *
 from .elmore import *
 from .linear_regression import *
 from .neural_network import *
+from .gaussian_process import *
 from .setup_hold import *
 from .functional import *
 from .simulation import *

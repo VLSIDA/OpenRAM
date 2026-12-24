@@ -44,10 +44,13 @@ else:
 data_path = data_dir + '/' + data_file
 
 class regression_model(simulation):
+    # Min/max scaling is the historical behaviour of every model
+    scaling_method = minmax_scaling() # each instance gets the default scaling method even without init
 
-    def __init__(self, sram, spfile, corner):
+    def __init__(self, sram, spfile, corner, scaling_method=minmax_scaling()):
         super().__init__(sram, spfile, corner)
         self.set_corner(corner)
+        self.scaling_method = scaling_method
 
     def get_lib_values(self, load_slews):
         """
@@ -116,8 +119,8 @@ class regression_model(simulation):
         Generate a model and prediction for LIB output
         """
 
-        #Scaled the inputs using first data file as a reference
-        scaled_inputs = np.asarray([scale_input_datapoint(model_inputs, data_path)])
+        # Scaled the inputs using first data file as a reference
+        scaled_inputs = np.asarray([self.scaling_method.scale_input(model_inputs, data_path)])
 
         predictions = {}
         out_pos = 0
@@ -125,18 +128,28 @@ class regression_model(simulation):
             m = models[dname]
 
             scaled_pred = self.model_prediction(m, scaled_inputs)
-            pred = unscale_data(scaled_pred.tolist(), data_path, pos=self.num_inputs+out_pos)
+            pred = self.scaling_method.unscale_output(scaled_pred.tolist(), data_path, pos=self.num_inputs+out_pos)
             debug.info(2,"Unscaled Prediction = {}".format(pred))
+            # The LIB format has no field for an uncertainty, so it is only reported
+            scaled_std = self.model_prediction_std(m, scaled_inputs)
+            if scaled_std is not None:
+                debug.info(1, "{} = {} with sigma = {}".format(dname, pred[0], scaled_std[0]))
             predictions[dname] = pred[0]
             out_pos+=1
         return predictions
+
+    def model_prediction_std(self, model, features):
+        """
+        Optional predictive standard deviation, None if the model has no uncertainty
+        """
+        return None
 
     def train_models(self):
         """
         Generate and return models
         """
         self.output_names = get_data_names(data_path)[self.num_inputs:]
-        data = get_scaled_data(data_path)
+        data = self.scaling_method.scale_data(data_path)
         features, labels = data[:, :self.num_inputs], data[:,self.num_inputs:]
 
         output_num = 0
@@ -152,7 +165,7 @@ class regression_model(simulation):
     def score_model(self):
         num_inputs = 9 #FIXME - should be defined somewhere else
         self.output_names = get_data_names(data_path)[num_inputs:]
-        data = get_scaled_data(data_path)
+        data = self.scaling_method.scale_data(data_path)
         features, labels = data[:, :num_inputs], data[:,num_inputs:]
 
         output_num = 0
@@ -166,17 +179,25 @@ class regression_model(simulation):
             output_num+=1
 
 
-    def cross_validation(self, test_only=None):
+    # TODO - grouping the folds by configuration (grouped=True) and shuffling (shuffled=True) would
+    # return an honest score. Since the former version was non-grouped and non-shuffled the
+    # default parameters were set accordingly. Consider changing the default parameters.
+    def cross_validation(self, test_only=None, n_splits=10, grouped=False, shuffled=False, state_random=0,
+                         scoring="r2_scaled"):
         """Wrapper for sklean cross validation function for OpenRAM regression models.
            Returns the mean accuracy for each model/output."""
 
         from sklearn.model_selection import cross_val_score
+        debug.check(scoring in names_scoring, "Unknown scoring method {0}, use one of {1}.".format(scoring, names_scoring)) # names_scoring is from analytical_util.py
         untrained_model = self.get_model()
 
         num_inputs = 9 #FIXME - should be defined somewhere else
-        self.output_names = get_data_names(data_path)[num_inputs:]
-        data = get_scaled_data(data_path)
+        names = get_data_names(data_path)
+        self.output_names = names[num_inputs:]
+        data = self.scaling_method.scale_data(data_path)
         features, labels = data[:, :num_inputs], data[:,num_inputs:]
+        groups = get_groups(features, names[:num_inputs]) if grouped else None
+        splitter = create_k_fold_splitter(n_splits, grouped, shuffled, state_random)
 
         models = {}
         debug.info(1, "Output name, mean_accuracy, std_dev")
@@ -188,11 +209,23 @@ class regression_model(simulation):
         for o_name in test_outputs:
             output_num = self.output_names.index(o_name)
             output_label = labels[:,output_num]
-            scores = cross_val_score(untrained_model, features, output_label, cv=10)
+            scores = cross_val_score(untrained_model, features, output_label, cv=splitter, groups=groups, scoring=self.get_scorer(scoring, num_inputs+output_num))
             debug.info(1, "{}, {}, {}".format(o_name, scores.mean(), scores.std()))
             model_scores[o_name] = scores.mean()
 
         return model_scores
+
+    def get_scorer(self, scoring, pos):
+        """Returns the scorer of cross_val_score(), None for the default R^2 of the estimator."""
+        if scoring == "r2_scaled":
+            return None
+
+        def scorer(estimator, features, labels):
+            y_true = np.asarray(self.scaling_method.unscale_output(list(labels), data_path, pos=pos))
+            y_predicted = np.asarray(self.scaling_method.unscale_output(list(np.ravel(estimator.predict(features))),
+                                                                        data_path, pos=pos))
+            return calculate_score(y_true, y_predicted, scoring)
+        return scorer
 
     # Fixme - only will work for sklearn regression models
     def save_model(self, model_name, model):

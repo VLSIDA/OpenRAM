@@ -10,12 +10,13 @@ from sklearn.linear_model import LinearRegression
 from openram import debug
 from openram import OPTS
 from .regression_model import regression_model
+from .analytical_util import minmax_scaling
 
 
 class linear_regression(regression_model):
 
-    def __init__(self, sram, spfile, corner):
-        super().__init__(sram, spfile, corner)
+    def __init__(self, sram, spfile, corner, scaling_method=minmax_scaling()):
+        super().__init__(sram, spfile, corner, scaling_method)
 
     def get_model(self):
         return Ridge()

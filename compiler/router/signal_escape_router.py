@@ -4,8 +4,10 @@
 # All rights reserved.
 #
 from openram import debug
+from openram.base import utils
 from openram.base.vector import vector
 from openram.base.vector3d import vector3d
+from openram.tech import drc
 from openram import OPTS
 from .graph import graph
 from .graph_shape import graph_shape
@@ -140,10 +142,18 @@ class signal_escape_router(router):
         """
 
         ll, ur = self.bbox
-        wide = self.track_wire
 
         for side in ["top", "bottom", "left", "right"]:
             vertical = side in ["left", "right"]
+
+            # They must lie on the non-preferred direction since the side supply
+            # pins will lie on the preferred direction
+            layer = self.get_layer(int(not vertical))
+
+            # A pin is the part of its wire inside this shape. Make it deep
+            # enough for the pin alone to meet the minimum area of the layer
+            min_length = utils.ceil(drc["minarea_{}".format(layer)] / self.track_wire)
+            wide = max(self.track_wire, min_length)
 
             # Calculate the lower left coordinate
             if side == "top":
@@ -165,9 +175,6 @@ class signal_escape_router(router):
                 shape_height = wide
 
             # Add this new pin
-            # They must lie on the non-preferred direction since the side supply
-            # pins will lie on the preferred direction
-            layer = self.get_layer(int(not vertical))
             nll = vector(offset.x, offset.y)
             nur = vector(offset.x + shape_width, offset.y + shape_height)
             rect = [nll, nur]

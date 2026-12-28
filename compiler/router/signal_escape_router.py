@@ -3,15 +3,14 @@
 # Copyright (c) 2016-2024 Regents of the University of California, Santa Cruz
 # All rights reserved.
 #
-from math import ceil
 from openram import debug
+from openram.base import utils
 from openram.base.vector import vector
 from openram.base.vector3d import vector3d
 from openram.tech import drc
 from openram import OPTS
 from .graph import graph
 from .graph_shape import graph_shape
-from .graph_utils import snap
 from .router import router
 
 
@@ -153,9 +152,8 @@ class signal_escape_router(router):
 
             # A pin is the part of its wire inside this shape. Make it deep
             # enough for the pin alone to meet the minimum area of the layer
-            grid = drc["grid"]
-            min_length = drc["minarea_{}".format(layer)] / self.track_wire
-            wide = max(self.track_wire, snap(ceil(round(min_length / grid, 3)) * grid))
+            min_length = utils.ceil(drc["minarea_{}".format(layer)] / self.track_wire)
+            wide = max(self.track_wire, min_length)
 
             # Calculate the lower left coordinate
             if side == "top":

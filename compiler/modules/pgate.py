@@ -10,6 +10,7 @@ from bisect import bisect_left
 from openram import debug
 from openram.base import design
 from openram.base import vector
+from openram.sram_factory import factory
 from openram.tech import layer, drc
 from openram.tech import cell_properties as cell_props
 from openram import OPTS
@@ -328,9 +329,15 @@ class pgate(design):
                               self.get_tx_insts("nmos")[0].by())
         contact_offset = vector(contact_xoffset, contact_yoffset)
 
-        # Offset by half a contact
+        # Offset by half a contact. The well tap can be taller than the
+        # contact of the transistor.
+        well_contact = factory.create(module_type="contact",
+                                      layer_stack=layer_stack,
+                                      implant_type="p",
+                                      well_type="p",
+                                      directions=("V", "V"))
         contact_offset += vector(0.5 * nmos.active_contact.first_layer_width,
-                                 0.5 * nmos.active_contact.first_layer_height)
+                                 0.5 * well_contact.first_layer_height)
         self.pwell_contact= self.add_via_center(layers=layer_stack,
                                                 offset=contact_offset,
                                                 implant_type="p",

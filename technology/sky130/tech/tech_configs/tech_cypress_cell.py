@@ -520,6 +520,8 @@ drc["pwell_to_nwell"] = 0
 drc.add_layer("nwell",
               width=0.840,
               spacing=1.270)
+# nwell.6 Minimum enclosure of the hole in the nwell moat by the dnwell
+drc["nwell_overlap_dnwell"] = 1.030
 
 # poly.1a Minimum width of poly
 # poly.2 Minimum spacing of poly AND active

@@ -211,7 +211,10 @@ class column_mux(pgate):
         # Route to the bottom
         ll = (self.nmos_lower.ll() - vector(2 * [self.implant_enclose_active])).scale(1, 0)
         # Don't route to the top
-        ur = self.nmos_upper.ur() + vector(self.implant_enclose_active, 0)
+        ur = self.nmos_upper.ur() + vector(2 * [self.implant_enclose_active])
+        # Cover the full column so that the implants of adjacent columns abut
+        ll = vector(min(ll.x, 0), ll.y)
+        ur = vector(max(ur.x, self.bitcell.width), ur.y)
         self.add_rect("nimplant",
                       ll,
                       ur.x - ll.x,

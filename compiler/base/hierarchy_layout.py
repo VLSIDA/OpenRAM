@@ -2194,8 +2194,21 @@ class layout():
                       height=ur.y - ll.y,
                       width=ur.x - ll.x)
 
-        # Add the moat
-        self.add_path("nwell", [ll, lr, ur, ul, ll - vector(0, 0.5 * self.nwell_width)])
+        # Add the moat. It is centered on the edge of the dnwell unless the
+        # technology needs a larger overlap, which widens it to the inside.
+        half_width = 0.5 * self.nwell_width
+        overlap = half_width
+        if "nwell_overlap_dnwell" in drc.keys():
+            overlap = max(overlap, drc("nwell_overlap_dnwell"))
+        width = half_width + overlap
+        shift = 0.5 * (overlap - half_width)
+        moat_ll = ll + vector(shift, shift)
+        moat_lr = lr + vector(-shift, shift)
+        moat_ur = ur - vector(shift, shift)
+        moat_ul = ul + vector(shift, -shift)
+        self.add_path("nwell",
+                      [moat_ll, moat_lr, moat_ur, moat_ul, moat_ll - vector(0, 0.5 * width)],
+                      width=width)
 
         # Add the taps
         layer_stack = self.active_stack

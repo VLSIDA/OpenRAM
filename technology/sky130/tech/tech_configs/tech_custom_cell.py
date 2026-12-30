@@ -8,6 +8,7 @@
 
 import os
 from openram import drc as d
+from openram.tech.pdk import configure_narrow_models
 
 """
 File containing the process technology parameters for Skywater 130nm.
@@ -738,6 +739,7 @@ drc.add_enclosure("m5",
 spice = {}
 spice["nmos"] = "sky130_fd_pr__nfet_01v8"
 spice["pmos"] = "sky130_fd_pr__pfet_01v8"
+configure_narrow_models(spice, use_klayout=use_klayout)
 spice["power"]="vccd1"
 spice["ground"]="vssd1"
 

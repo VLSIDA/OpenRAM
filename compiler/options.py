@@ -142,7 +142,7 @@ class options(optparse.Values):
     # Output temporary file used to format HTML page
     output_datasheet_info = True
     # Determines which analytical model to use.
-    # Available Models: elmore, linear_regression
+    # Available Models: elmore, cacti, linear_regression, neural_network, gaussian_process
     model_name = "elmore"
     # Write graph to a file
     write_graph = False

@@ -231,7 +231,9 @@ class delay(simulation):
         bit_row = self.get_address_row_number(probe_address)
         if OPTS.top_process == "memchar":
             cell_name = self.cell_name.format(bit_row, bit_col)
-            storage_names = ("Q", "Q_bar")
+            # No bitcell instance in the stand-alone characterizer: take the names
+            # the technology declares (defaults to Q and Q_bar)
+            storage_names = tech.cell_properties.bitcell_1port.storage_nets
         else:
             (cell_name, cell_inst) = self.sram.get_cell_name(self.sram.name, bit_row, bit_col)
             storage_names = cell_inst.mod.get_storage_net_names()
@@ -442,7 +444,7 @@ class delay(simulation):
                                 t_rise=self.slew,
                                 t_fall=self.slew)
 
-        self.sf.write(".include {0}".format(temp_meas))
+        self.sf.write(".include {0}".format(self.stim.rel_path(temp_meas)))
         # self.load_all_measure_nets()
         self.write_delay_measures()
         # self.write_simulation_saves()
@@ -501,7 +503,7 @@ class delay(simulation):
         for port in self.all_ports:
             self.stim.gen_constant(sig_name="CLK{0}".format(port), v_val=0)
 
-        self.sf.write(".include {}".format(temp_meas))
+        self.sf.write(".include {}".format(self.stim.rel_path(temp_meas)))
         self.write_power_measures()
 
         # run until the end of the cycle time

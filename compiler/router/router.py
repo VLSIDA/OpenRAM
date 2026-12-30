@@ -99,6 +99,10 @@ class router(router_tech):
             ll = vector(boundary[0], boundary[1])
             ur = vector(boundary[2], boundary[3])
             rect = [ll, ur]
+            # Skip degenerate zero-width/height pins (e.g. from IHP standard cells)
+            if ll.x >= ur.x or ll.y >= ur.y:
+                debug.warning("Skipping zero-size pin '{}' at {}".format(pin_name, rect))
+                continue
             new_pin = graph_shape(pin_name, rect, layer)
             # Skip this pin if it's contained by another pin of the same type
             if new_pin.core_contained_by_any(pin_set):

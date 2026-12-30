@@ -301,6 +301,22 @@ class stimuli():
         # end the stimulus file
         self.sf.write(".end\n\n")
 
+    def is_external(self, path):
+        """ True for files outside the stimulus file's tree (e.g. PDK models). """
+        path = os.path.abspath(path)
+        stim_dir = os.path.dirname(os.path.abspath(self.sf.name))
+        rel = os.path.relpath(path, stim_dir)
+        return (os.path.commonpath([path, stim_dir]) == os.sep
+                or rel.startswith(os.pardir + os.sep + os.pardir + os.sep + os.pardir))
+
+    def rel_path(self, path):
+        """ Path relative to the stimulus file, which is where ngspice resolves
+        includes from, so stimulus files do not embed machine-specific paths.
+        External files stay absolute: a relative path to them would be just as
+        machine-specific, only longer. """
+        return os.path.abspath(path) if self.is_external(path) else \
+            os.path.relpath(os.path.abspath(path), os.path.dirname(os.path.abspath(self.sf.name)))
+
     def write_include(self, circuit):
         """Writes include statements, inputs are lists of model files"""
 
@@ -311,7 +327,13 @@ class stimuli():
             else:
                 item[0] = item[0].replace("SIMULATOR", "ngspice")
             if os.path.isfile(item[0]):
-                self.sf.write(".lib \"{0}\" {1}\n".format(item[0], item[1]))
+                if (OPTS.spice_name or "ngspice") == "ngspice" and self.is_external(item[0]):
+                    # By name only, found via the sourcepath run_sim puts in .spiceinit
+                    # (the PDK convention), so the stimulus carries no install path
+                    lib = os.path.basename(item[0])
+                else:
+                    lib = self.rel_path(item[0])
+                self.sf.write(".lib \"{0}\" {1}\n".format(lib, item[1]))
             else:
                 debug.error("Could not find spice library: {0}\nSet SPICE_MODEL_DIR to over-ride path.\n".format(item[0]), -1)
 
@@ -322,7 +344,7 @@ class stimuli():
                 item = item.replace("SIMULATOR", OPTS.spice_name.lower())
             else:
                 item = item.replace("SIMULATOR", "ngspice")
-            self.sf.write(".include \"{0}\"\n".format(item))
+            self.sf.write(".include \"{0}\"\n".format(self.rel_path(item)))
 
     def add_comment(self, msg):
         self.sf.write(msg + "\n")
@@ -396,6 +418,13 @@ class stimuli():
             ng_cfg.write("set num_threads={}\n".format(OPTS.num_sim_threads))
             ng_cfg.write("set ngbehavior=hsa\n")
             ng_cfg.write("set ng_nomodcheck\n")
+            lib_dirs = sorted(set(os.path.dirname(os.path.abspath(lib[0]))
+                                  for lib in self.device_libraries))
+            if lib_dirs:
+                ng_cfg.write("setcs sourcepath = ( $sourcepath {} )\n".format(" ".join(lib_dirs)))
+            # Technology-specific init, e.g. OSDI compact-model plugins (IHP PSP103)
+            for line in tech.spice.get("ngspice_init", []):
+                ng_cfg.write(line + "\n")
             ng_cfg.close()
 
             cmd = "{0} -b -o {2}timing.lis {1}".format(OPTS.spice_exe,
@@ -417,7 +446,9 @@ class stimuli():
                 .format(shlex.quote(cmd))
             )
         debug.info(2, cmd)
-        proc = subprocess.run(cmd, stdout=spice_stdout, stderr=spice_stderr, shell=True)
+        # Run from the temp dir: ngspice reads the .spiceinit written there from its cwd
+        proc = subprocess.run(cmd, stdout=spice_stdout, stderr=spice_stderr, shell=True,
+                              cwd=OPTS.openram_temp)
 
         spice_stdout.close()
         spice_stderr.close()

@@ -1,0 +1,24 @@
+* write driver: write din=@DIN@ into a cell holding the opposite value, 128-row bitline
+.lib cornerMOSlv.lib mos_tt
+.include @INC@
+.include cell.sp
+.param din=@DIN@
+V1 vdd 0 1.2
+Vd din 0 {1.2*din}
+Ven en 0 PULSE(0 1.2 1n 50p 50p 2n 10n)
+Vwl wl 0 PULSE(0 1.2 1n 50p 50p 2n 10n)
+Cbl bl 0 100f
+Cbr br 0 100f
+X1 din bl br en vdd 0 write_driver
+Rbl bl blc 500
+Rbr br brc 500
+X2 blc brc wl vdd 0 cell_1rw
+.ic v(bl)=1.2 v(br)=1.2 v(blc)=1.2 v(brc)=1.2 v(x2.q)={1.2*(1-din)} v(x2.qb)={1.2*din}
+.tran 2p 4n uic
+.control
+run
+meas tran qend FIND v(x2.q) AT=3.9n
+meas tran tflip TRIG v(en) VAL=0.6 RISE=1 TARG v(x2.q) VAL=0.6 CROSS=1
+echo RES $&qend $&tflip
+.endc
+.end

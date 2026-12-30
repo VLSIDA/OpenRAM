@@ -8,7 +8,9 @@
 import collections
 from openram import debug
 from openram.tech import drc
+from openram import OPTS
 from .vector import vector
+from .utils import ceil
 from .design import design
 
 
@@ -38,12 +40,20 @@ class channel_net():
     def __lt__(self, other):
         return self.min_value < other.min_value
 
-    def pin_overlap(self, pin1, pin2, pitch):
-        """ Check for vertical or horizontal overlap of the two pins """
+    def pin_overlap(self, pin1, pin2, pitch, channel=None):
+        """
+        Check for vertical or horizontal overlap of the two pins.
+        With channel (the channel's y, or x if vertical), pin1 must lie below
+        (left of) the channel and pin2 above (right of) it.
+        """
 
         # FIXME: If the pins are not in a row, this may break.
         # However, a top pin shouldn't overlap another top pin,
         # for example, so the extra comparison *shouldn't* matter.
+        if channel is not None:
+            if self.vertical:
+                return pin1.cx() < channel < pin2.cx() and abs(pin1.center().y - pin2.center().y) < pitch
+            return pin1.cy() < channel < pin2.cy() and abs(pin1.center().x - pin2.center().x) < pitch
 
         # Pin 1 must be in the "BOTTOM" set
         x_overlap = pin1.by() < pin2.by() and abs(pin1.center().x - pin2.center().x) < pitch
@@ -53,7 +63,7 @@ class channel_net():
         overlaps = (not self.vertical and x_overlap) or (self.vertical and y_overlap)
         return overlaps
 
-    def pins_overlap(self, other, pitch):
+    def pins_overlap(self, other, pitch, channel=None):
         """
         Check all the pin pairs on two nets and return a pin
         overlap if any pin overlaps.
@@ -61,7 +71,7 @@ class channel_net():
 
         for pin1 in self.pins:
             for pin2 in other.pins:
-                if self.pin_overlap(pin1, pin2, pitch):
+                if self.pin_overlap(pin1, pin2, pitch, channel):
                     return True
 
         return False
@@ -155,6 +165,17 @@ class channel_route(design):
                 g[other_pin].remove(pin)
         return g
 
+    def has_cycle(self, g):
+        """ True if the constraint graph (net -> nets it must wait for) has a cycle """
+        g = {name: set(deps) for name, deps in g.items()}
+        while g:
+            free = [name for name, deps in g.items() if not deps]
+            if not free:
+                return True
+            for name in free:
+                self.remove_net_from_graph(name, g)
+        return False
+
     def route(self):
         # Create names for the nets for the graphs
         nets = []
@@ -209,6 +230,20 @@ class channel_route(design):
                     vcg[net2.name].add(net1.name)
 
         # Check if there are any cycles net1 <---> net2 in the VCG
+        # IHP: pin_overlap orders two pins by their own position, so two top pins at
+        # different heights (bank pins) constrain each other, and with a real
+        # constraint between the same nets that is a cycle. Only then, count just
+        # the pin pairs on opposite sides of the channel (routes that work keep
+        # their constraint graph).
+        if OPTS.tech_name == "ihp" and self.has_cycle(vcg):
+            channel = self.offset.x if self.vertical else self.offset.y
+            debug.info(1, "{}: cyclic VCG {}; counting only pins across the channel".format(self.name, dict(vcg)))
+            for net in nets:
+                vcg[net.name] = set()
+            for net1 in nets:
+                for net2 in nets:
+                    if net1.name != net2.name and net1.pins_overlap(net2, pitch, channel):
+                        vcg[net2.name].add(net1.name)
 
 
         # Some of the pins may be to the left/below the channel offset,
@@ -398,10 +433,22 @@ class channel_route(design):
             mid = vector(trunk_offset.x, pin_pos.y)
             self.add_path(self.horizontal_layer, [pin_pos, mid])
             if not non_preferred_route:
-                self.add_via_center(layers=self.layer_stack,
-                                    offset=mid,
-                                    directions=self.directions)
+                trunk_via = self.add_via_center(layers=self.layer_stack,
+                                                offset=mid,
+                                                directions=self.directions)
             self.add_via_stack_center(from_layer=pin.layer,
                                       to_layer=self.horizontal_layer,
                                       offset=pin_pos)
+
+        # IHP: a trunk only just over a pitch long is, with its two end landings,
+        # below the vertical layer's min area (Mn.d): lengthen it past the landings
+        if OPTS.tech_name == "ihp" and not non_preferred_route:
+            width = drc["minwidth_{}".format(self.vertical_layer)]
+            landing = trunk_via.mod.second_layer_height
+            short = drc["minarea_{}".format(self.vertical_layer)] / width - (max_y - min_y + landing)
+            if short > 0:
+                ext = 0.5 * landing + ceil(0.5 * short)
+                self.add_path(self.vertical_layer,
+                              [vector(trunk_offset.x, min_y - ext),
+                               vector(trunk_offset.x, max_y + ext)])
 

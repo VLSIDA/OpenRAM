@@ -11,6 +11,7 @@ from openram.base import logical_effort
 from openram.sram_factory import factory
 from openram.tech import drc, parameter, spice
 from openram.tech import cell_properties as cell_props
+from openram import OPTS
 from .pgate import *
 
 
@@ -183,6 +184,18 @@ class pnand2(pgate):
         self.inputA_yoffset = max(active_contact_to_poly_contact,
                                   active_to_poly_contact,
                                   active_to_poly_contact2)
+
+        # IHP: keep the A poly contact itself (not only its poly enclosure)
+        # contact_poly_to_active above the active (Cnt.e), and its M1 landing
+        # an M1 space above the nmos source M1 (M1.b).
+        if OPTS.tech_name == "ihp":
+            active_to_contact_cnte = active_top + drc("contact_poly_to_active") \
+                                     + 0.5 * self.poly_contact.contact_width
+            self.inputA_yoffset = max(self.inputA_yoffset, active_to_contact_cnte)
+            source_clear = self.nmos1_inst.get_pin("S").uy() \
+                           + self.route_layer_space \
+                           + 0.5 * self.poly_contact.second_layer_height
+            self.inputA_yoffset = max(self.inputA_yoffset, source_clear)
 
         apin = self.route_input_gate(self.pmos1_inst,
                                      self.nmos1_inst,

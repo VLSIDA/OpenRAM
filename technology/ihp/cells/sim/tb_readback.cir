@@ -1,0 +1,30 @@
+* write din=@DIN@ with the write driver, precharge, read back through the sense amp
+* (16-row bitline: 15 fF; ideal precharge; cell starts holding the opposite value)
+.lib cornerMOSlv.lib mos_tt
+.include @WD@
+.include @SA@
+.include cell.sp
+.param din=@DIN@
+V1 vdd 0 1.2
+Vd din 0 {1.2*din}
+* write 1..3 ns, precharge 3.5..5 ns, read: wl 5.5..8 ns, sense enable at 7 ns
+Ven  wen 0 PWL(0 0 1n 0 1.05n 1.2 3n 1.2 3.05n 0)
+Vwl  wl  0 PWL(0 0 1n 0 1.05n 1.2 3n 1.2 3.05n 0 5.5n 0 5.55n 1.2 8n 1.2 8.05n 0)
+Vpc  pcb 0 PWL(0 0 0.9n 0 0.95n 1.2 3.5n 1.2 3.55n 0 5.4n 0 5.45n 1.2)
+Vse  sen 0 PWL(0 0 7n 0 7.05n 1.2 8.5n 1.2 8.55n 0)
+Cbl bl 0 15f
+Cbr br 0 15f
+XPbl bl pcb vdd vdd sg13_lv_pmos w=1u l=0.13u
+XPbr br pcb vdd vdd sg13_lv_pmos w=1u l=0.13u
+X1 din bl br wen vdd 0 write_driver
+X2 bl br wl vdd 0 cell_1rw
+X3 bl br dout sen vdd 0 sense_amp
+C1 dout 0 10f
+.ic v(x2.q)={1.2*(1-din)} v(x2.qb)={1.2*din}
+.tran 5p 9n uic
+.control
+run
+meas tran vo FIND v(dout) AT=8.4n
+echo RES $&vo
+.endc
+.end

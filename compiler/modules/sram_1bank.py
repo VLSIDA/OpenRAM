@@ -242,6 +242,27 @@ class sram_1bank(design, verilog, lef):
     def create_modules(self):
         debug.error("Must override pure virtual function.", -1)
 
+    def collect_grid_supply_pins(self, inst, name, grid_layers):
+        """
+        IHP: the supply pins named `name` on the power-grid layers anywhere below
+        `inst`, in this level's coordinates.
+        """
+        import copy
+        pins = []
+        mod = inst.mod
+        try:
+            own = mod.get_pins(name)
+        except Exception:
+            own = []
+        for p in own:
+            if p.layer in grid_layers:
+                pins.append(copy.deepcopy(p))
+        for child in getattr(mod, "insts", []):
+            pins.extend(self.collect_grid_supply_pins(child, name, grid_layers))
+        for p in pins:
+            p.transform(inst.offset, inst.mirror, inst.rotate)
+        return pins
+
     def route_supplies(self, bbox=None):
         """ Route the supply grid and connect the pins to them. """
 
@@ -251,11 +272,27 @@ class sram_1bank(design, verilog, lef):
             for inst in self.insts:
                 self.copy_power_pins(inst, pin_name, self.ext_supply[pin_name])
 
+        # IHP: the modules' supply collectors (route_vertical_pins in the decoders,
+        # wordline drivers, flop arrays) sit deep in the hierarchy, where the
+        # router's label-based pin search (top-level labels only) does not see
+        # them. Hand them to the router directly.
+        extra_supply_pins = None
+        if OPTS.tech_name == "ihp":
+            grid_layers = set(self.pwr_grid_layers)
+            extra_supply_pins = {}
+            for pin_name in ["vdd", "gnd"]:
+                collectors = []
+                for inst in self.insts:
+                    collectors.extend(self.collect_grid_supply_pins(inst, pin_name, grid_layers))
+                extra_supply_pins[self.ext_supply[pin_name]] = collectors
+                debug.info(1, "[supply] {} {} collector pins".format(len(collectors), pin_name))
+
         from openram.router import supply_router as router
         rtr = router(layers=self.supply_stack,
                      design=self,
                      bbox=bbox,
-                     pin_type=OPTS.supply_pin_type)
+                     pin_type=OPTS.supply_pin_type,
+                     extra_supply_pins=extra_supply_pins)
         rtr.route()
 
         if OPTS.supply_pin_type in ["left", "right", "top", "bottom", "ring"]:
@@ -1290,13 +1327,18 @@ class sram_1bank(design, verilog, lef):
                 # Only input (besides pins) is the replica bitline
                 src_pin = self.control_logic_insts[port].get_pin("rbl_bl")
                 dest_pin = self.bank_inst.get_pin("rbl_bl_{0}_{0}".format(port))
-                self.add_wire(self.m3_stack,
+                # IHP: the horizontal run crosses the whole control logic, whose supply
+                # straps land a min-area Metal3 pad at every row boundary; at the bank
+                # pin's height it can pass 0.07 um from one (M3.b). Run it on Metal5,
+                # which nothing else below the bank uses.
+                stack, h_layer = (self.m4_stack[::-1], "m5") if OPTS.tech_name == "ihp" else (self.m3_stack, "m3")
+                self.add_wire(stack,
                               [src_pin.center(), vector(src_pin.cx(), dest_pin.cy()), dest_pin.rc()])
                 self.add_via_stack_center(from_layer=src_pin.layer,
                                           to_layer="m4",
                                           offset=src_pin.center())
                 self.add_via_stack_center(from_layer=dest_pin.layer,
-                                          to_layer="m3",
+                                          to_layer=h_layer,
                                           offset=dest_pin.center())
 
     def route_row_addr_dff(self):

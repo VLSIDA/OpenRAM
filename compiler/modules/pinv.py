@@ -65,6 +65,12 @@ class pinv(pgate):
                               self.output_pos.y,
                               "A",
                               position="farleft")
+        # IHP: the A landing alone is below the M1 min area (M1.d) where no wire
+        # reaches it (the clock buffer's input); a square pad merges elsewhere.
+        if OPTS.tech_name == "ihp":
+            self.add_min_area_rect_center(self.route_layer,
+                                          self.get_pin("A").center(),
+                                          square=True)
         self.route_outputs()
         self.route_supply_rails()
         self.connect_rails()

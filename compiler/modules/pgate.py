@@ -10,6 +10,7 @@ from bisect import bisect_left
 from openram import debug
 from openram.base import design
 from openram.base import vector
+from openram.sram_factory import factory
 from openram.tech import layer, drc
 from openram.tech import cell_properties as cell_props
 from openram import OPTS
@@ -53,6 +54,17 @@ class pgate(design):
         # Currently the "extend" drc rule acts to fulfil minimum metal areas on contacts and isnt reflective of an actual drc rule
         if OPTS.tech_name == "gf180mcu":
             contact_to_vdd_rail_space += 0.5 * self.route_layer_space
+
+        if OPTS.tech_name == "ihp":
+            # The S/D M1 of a min-width (dogbone) device reaches 0.04 um further
+            # towards the rail than assumed (M1.b).
+            sd_contact_rail_shortfall = 0.04
+            contact_to_vdd_rail_space += sd_contact_rail_shortfall
+            # Move both rows further off the rails, into the empty middle of the
+            # cell: more S/D-to-rail clearance (M1.b), and the implants of
+            # abutting cells no longer pinch into a narrow neck at the rail (pSD.a).
+            transistor_rail_pushback = 0.22
+            contact_to_vdd_rail_space += transistor_rail_pushback
         # This is a poly-to-poly of a flipped cell
         poly_to_poly_gate_space = self.poly_extend_active + 0.5 * self.poly_space
 
@@ -208,8 +220,13 @@ class pgate(design):
         layer_stack = self.active_stack
 
         # To the right a spacing away from the pmos right active edge
+        tap_space = self.active_space
+        if OPTS.tech_name == "ihp":
+            # The pmos pSD (0.13 um past its active) must clear the tap's N+ active
+            # (pSD.d); the cell widens to fit.
+            tap_space = max(tap_space, drc("psd_to_nactiv_pwell") + 0.13)
         contact_xoffset = pmos_pos.x + pmos.active_width \
-                          + self.active_space
+                          + tap_space
 
         # Must be at least an well enclosure of active down
         # from the top of the well
@@ -221,7 +238,17 @@ class pgate(design):
                              - self.implant_enclose_active
         contact_offset = vector(contact_xoffset, contact_yoffset)
         # Offset by half a contact in x and y
-        contact_offset += vector(0.5 * pmos.active_contact.first_layer_width,
+        # (IHP: half the tap's own active, which contact.py widens for Act.d)
+        if OPTS.tech_name == "ihp":
+            tap = factory.create(module_type="contact",
+                                 layer_stack=layer_stack,
+                                 directions=("V", "V"),
+                                 implant_type="n",
+                                 well_type="n")
+            tap_half_width = 0.5 * tap.first_layer_width
+        else:
+            tap_half_width = 0.5 * pmos.active_contact.first_layer_width
+        contact_offset += vector(tap_half_width,
                                  0.5 * pmos.active_contact.first_layer_height)
         # This over-rides the default one with a custom direction
         self.nwell_contact = self.add_via_center(layers=layer_stack,
@@ -263,6 +290,12 @@ class pgate(design):
         """
         Add top-to-bottom implants for adjacency issues in s8.
         """
+        if OPTS.tech_name == "ihp":
+            # IHP: no cell-level implants. They leave pSD slivers and notches
+            # against the devices' own implants (pSD.a/pSD.b); the device implants
+            # of a gate already merge.
+            return
+
         if self.add_wells:
             rightx = None
         else:
@@ -321,15 +354,30 @@ class pgate(design):
         layer_stack = self.active_stack
 
         # To the right a spacing away from the nmos right active edge
+        tap_space = self.active_space
+        if OPTS.tech_name == "ihp":
+            # The tap's pSD (0.13 um past its active) must clear the nmos N+
+            # active (pSD.d); the cell widens to fit.
+            tap_space = max(tap_space, drc("psd_to_nactiv_pwell") + 0.13)
         contact_xoffset = nmos_pos.x + nmos.active_width \
-                          + self.active_space
+                          + tap_space
         # Allow an nimplant below it under the rail
         contact_yoffset = max(0.5 * self.implant_width + self.implant_enclose_active,
                               self.get_tx_insts("nmos")[0].by())
         contact_offset = vector(contact_xoffset, contact_yoffset)
 
         # Offset by half a contact
-        contact_offset += vector(0.5 * nmos.active_contact.first_layer_width,
+        # (IHP: half the tap's own active, which contact.py widens for Act.d)
+        if OPTS.tech_name == "ihp":
+            tap = factory.create(module_type="contact",
+                                 layer_stack=layer_stack,
+                                 directions=("V", "V"),
+                                 implant_type="p",
+                                 well_type="p")
+            tap_half_width = 0.5 * tap.first_layer_width
+        else:
+            tap_half_width = 0.5 * nmos.active_contact.first_layer_width
+        contact_offset += vector(tap_half_width,
                                  0.5 * nmos.active_contact.first_layer_height)
         self.pwell_contact= self.add_via_center(layers=layer_stack,
                                                 offset=contact_offset,

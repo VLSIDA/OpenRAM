@@ -9,6 +9,7 @@ import math
 from openram import debug
 from openram.base import design
 from openram.base import vector
+from openram.base.utils import round_to_grid
 from openram.sram_factory import factory
 from openram.tech import layer_properties as layer_props
 from openram.tech import layer_indices
@@ -312,6 +313,21 @@ class hierarchical_predecode(design):
                         dimensions=[1, 1],
                         directions=self.bus_directions)
 
+            if OPTS.tech_name == "ihp":
+                # Run (and its via landing on the rail) on the inverter's gnd side, one
+                # space clear of the 0.3 um rail: on the vdd side nand3_dec's C input
+                # sits too close to the rail to leave room for it (M1.b / V1.b with the
+                # C landing on the same rail); on the gnd side the nearest input (A) is
+                # >= 0.94 um up the row. Even rows have gnd at the bottom, mirrored
+                # (odd) rows at the top.
+                rail = self.inv.get_pin("gnd")
+                clear = 0.5 * rail.height() + drc["{0}_to_{0}".format(self.output_layer)] \
+                    + 0.5 * max(via.first_layer_height, drc["minwidth_{}".format(self.output_layer)])
+                if inv_num % 2:
+                    y_offset = (inv_num + 1) * self.inv.height - clear
+                else:
+                    y_offset = inv_num * self.inv.height + clear
+
             overlapping_pin_space = drc["{0}_to_{0}".format(self.output_layer)]
             total_buffer_space = (overlapping_pin_space + via.height)
             #FIXME: compute rail locations instead of just guessing and nudging
@@ -402,13 +418,18 @@ class hierarchical_predecode(design):
 
         # In other techs, we are using standard cell decoder cells with horizontal power
         else:
+            collect = {"vdd": {}, "gnd": {}}
             for num in range(0, self.number_of_outputs):
                 for n in ["vdd", "gnd"]:
                     and_pins = self.and_inst[num].get_pins(n)
+                    # IHP: as wide as the cells' rails, or the power pin's via landing
+                    # (taller than a min-width rail) notches the end of a cell rail (M1.b)
+                    rail_width = self.inv.get_pin(n).height() if OPTS.tech_name == "ihp" else None
                     for and_pin in and_pins:
                         self.add_segment_center(layer=and_pin.layer,
                                                 start=vector(0, and_pin.cy()),
-                                                end=vector(self.width, and_pin.cy()))
+                                                end=vector(self.width, and_pin.cy()),
+                                                width=rail_width)
 
                         # Add pins in two locations
                         if n == "vdd":
@@ -416,4 +437,27 @@ class hierarchical_predecode(design):
                         else:
                             xoffset = self.inv_inst[0].lx() - self.bus_space
                         pin_pos = vector(xoffset, and_pin.cy())
-                        self.add_power_pin(n, pin_pos, start_layer=and_pin.layer)
+                        if OPTS.tech_name == "ihp":
+                            # collected into one m4 strap per supply below
+                            collect[n].setdefault(round_to_grid(pin_pos.y), (pin_pos, and_pin.layer))
+                        else:
+                            self.add_power_pin(n, pin_pos, start_layer=and_pin.layer)
+            if OPTS.tech_name == "ihp":
+                # One supply pin per net: the rails' via stacks joined by a vertical
+                # strap on the upper grid layer. As a pin per rail, each rail was a
+                # separate supply-router target that the router could fail to reach
+                # (a predecoder rail left off the net, depending on routing order).
+                for n, rails in collect.items():
+                    via = None
+                    for pos, rail_layer in rails.values():
+                        via = self.add_via_stack_center(from_layer=rail_layer,
+                                                        to_layer=self.pwr_grid_layers[1],
+                                                        offset=pos)
+                    ys = [pos.y for pos, _ in rails.values()]
+                    x = next(iter(rails.values()))[0].x
+                    half = 0.5 * via.mod.second_layer_height
+                    self.add_layout_pin_segment_center(text=n,
+                                                       layer=self.pwr_grid_layers[1],
+                                                       start=vector(x, min(ys) - half),
+                                                       end=vector(x, max(ys) + half),
+                                                       width=via.mod.second_layer_width)

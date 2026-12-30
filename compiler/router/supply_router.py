@@ -16,7 +16,7 @@ class supply_router(router):
     This is the supply router that uses the Hanan grid graph method.
     """
 
-    def __init__(self, layers, design, bbox=None, pin_type=None):
+    def __init__(self, layers, design, bbox=None, pin_type=None, extra_supply_pins=None):
 
         # `router` is the base router class
         router.__init__(self, layers, design, bbox)
@@ -26,6 +26,8 @@ class supply_router(router):
         self.pin_type = pin_type
         # New pins are the side supply pins
         self.new_pins = {}
+        # Supply pins find_pins cannot see, by supply name (IHP: sram_1bank's collectors)
+        self.extra_supply_pins = extra_supply_pins or {}
 
 
     def route(self, vdd_name="vdd", gnd_name="gnd"):
@@ -42,6 +44,13 @@ class supply_router(router):
         # Find pins to be routed
         self.find_pins(vdd_name)
         self.find_pins(gnd_name)
+
+        self.inject_extra_pins()
+
+        # IHP: the router cannot reach an m1 pin (see drop_unreachable_pins)
+        if OPTS.tech_name == "ihp":
+            self.drop_unreachable_pins(vdd_name)
+            self.drop_unreachable_pins(gnd_name)
 
         # Find blockages and vias
         self.find_blockages()
@@ -71,6 +80,25 @@ class supply_router(router):
         routed_max = len(self.pins[vdd_name]) + len(self.pins[gnd_name])
         for pin_name in [vdd_name, gnd_name]:
             pins = self.pins[pin_name]
+            # IHP: routing statistics per net
+            if OPTS.tech_name == "ihp":
+                from collections import Counter
+                layer_hist = Counter(getattr(p, "layer", "?") for p in pins)
+                n_fake = sum(1 for p in pins if p in self.fake_pins)
+                skip_hist = Counter()
+                n_routed = 0
+                debug.info(1, "[supply] {}: {} pins ({} fake) by layer {}".format(
+                    pin_name, len(pins), n_fake, dict(layer_hist)))
+            # Which pins are joined (IHP: to repair edges dropped by the short guard)
+            parent = {p: p for p in pins}
+            def find(p):
+                while parent[p] is not p:
+                    parent[p] = parent[parent[p]]
+                    p = parent[p]
+                return p
+            def union(a, b):
+                parent[find(a)] = find(b)
+            guarded = []
             # Route closest pins according to the minimum spanning tree
             for source, target in self.get_mst_pairs(list(pins)):
                 # Create the graph
@@ -78,10 +106,28 @@ class supply_router(router):
                 g.create_graph(source, target)
                 # Find the shortest path from source to target
                 path = g.find_shortest_path()
-                # If no path is found, throw an error
+                # If no path is found, throw an error (or warn-and-skip for IHP)
                 if path is None:
+                    if OPTS.tech_name == "ihp":
+                        layer_src = getattr(source, "layer", "")
+                        layer_tgt = getattr(target, "layer", "")
+                        skip_hist[tuple(sorted((layer_src, layer_tgt)))] += 1
+                        # m1 pins are joined by cell abutment: no warning for those
+                        if layer_src != "m1" or layer_tgt != "m1":
+                            debug.warning("Couldn't route from {} to {}. Skipping (DRC may fail).".format(source, target))
+                        else:
+                            debug.info(1, "[supply] {}: no m1 route {} -> {}, assumed joined".format(
+                                pin_name, source, target))
+                            union(source, target)
+                        continue
                     self.write_debug_gds(gds_name="{}error.gds".format(OPTS.openram_temp), g=g, source=source, target=target)
                     debug.error("Couldn't route from {} to {}.".format(source, target), -1)
+                # IHP: drop a route that would touch the opposite supply (a short).
+                # That can cut a block off the net; repair_guarded reconnects it.
+                if OPTS.tech_name == "ihp" and self.path_hits_opposite_net(path, pin_name):
+                    skip_hist[("short-guard", "short-guard")] += 1
+                    guarded.append((source, target))
+                    continue
                 # Create the path shapes on layout
                 new_wires, new_vias = self.add_path(path)
                 # Find the recently added shapes
@@ -89,8 +135,126 @@ class supply_router(router):
                 self.find_vias(new_vias)
                 # Report routed count
                 routed_count += 1
+                union(source, target)
+                if OPTS.tech_name == "ihp":
+                    n_routed += 1
                 debug.info(2, "Routed {} of {} supply pins".format(routed_count, routed_max))
+            if OPTS.tech_name == "ihp":
+                n_routed += self.repair_guarded(pin_name, pins, guarded, find, union)
+                debug.info(1, "[supply] {}: routed {} edges, SKIPPED {} edges; skip layer-pairs {}".format(
+                    pin_name, n_routed, sum(skip_hist.values()), dict(skip_hist)))
 
+    def repair_guarded(self, pin_name, pins, guarded, find, union, max_tries=40):
+        """
+        IHP: reconnect the pieces that MST edges dropped by the short guard left
+        apart. For each such edge whose ends are still not joined, try other pin
+        pairs between the two pieces (nearest first) until one routes without
+        touching the opposite net. Returns the number of routes added.
+        """
+        added = 0
+        for source, target in guarded:
+            if find(source) is find(target):
+                continue
+            side_a = [p for p in pins if find(p) is find(source)]
+            side_b = [p for p in pins if find(p) is find(target)]
+            pairs = sorted(((a.distance(b), i, j) for i, a in enumerate(side_a)
+                            for j, b in enumerate(side_b)), key=lambda t: t[0])
+            for _, i, j in pairs[:max_tries]:
+                a, b = side_a[i], side_b[j]
+                g = graph(self)
+                g.create_graph(a, b)
+                path = g.find_shortest_path()
+                if path is None or self.path_hits_opposite_net(path, pin_name):
+                    continue
+                new_wires, new_vias = self.add_path(path)
+                self.find_blockages(pin_name, new_wires)
+                self.find_vias(new_vias)
+                union(a, b)
+                added += 1
+                break
+            else:
+                debug.warning("[supply] {}: could not reconnect {} after dropping the route to {}".format(
+                    pin_name, source, target))
+        debug.info(1, "[supply] {}: {} guarded edges, {} repair routes".format(pin_name, len(guarded), added))
+        return added
+
+
+    def path_hits_opposite_net(self, path, pin_name):
+        """
+        IHP: True if the wires/vias of this path would overlap a (spacing-inflated)
+        blockage of the opposite supply.
+        """
+        opposite = self.gnd_name if pin_name == self.vdd_name else self.vdd_name
+        opp = [b for b in self.blockages if getattr(b, "name", None) == opposite]
+        if not opp:
+            return False
+
+        # The path's wire/via footprints, as add_path would draw them
+        nodes = self.prepare_path(path)
+        rects = []  # list of (zindex, ll, ur)
+        for i in range(len(nodes) - 1):
+            s = nodes[i].center
+            e = nodes[i + 1].center
+            direction = nodes[i].get_direction(nodes[i + 1])
+            if direction == (1, 1):  # via: footprint on both layers
+                ll = vector(s.x - self.half_wire, s.y - self.half_wire)
+                ur = vector(s.x + self.half_wire, s.y + self.half_wire)
+                for z in {int(s.z), int(e.z)}:
+                    rects.append((z, ll, ur))
+            else:  # wire on layer s.z
+                ll = vector(min(s.x, e.x) - self.half_wire, min(s.y, e.y) - self.half_wire)
+                ur = vector(max(s.x, e.x) + self.half_wire, max(s.y, e.y) + self.half_wire)
+                rects.append((int(s.z), ll, ur))
+
+        for (z, ll, ur) in rects:
+            for b in opp:
+                if self.get_zindex(b.lpp) != z:
+                    continue
+                bll, bur = b.rect
+                if ll.x < bur.x and ur.x > bll.x and ll.y < bur.y and ur.y > bll.y:
+                    return True
+        return False
+
+
+    def drop_unreachable_pins(self, pin_name):
+        """
+        IHP: take the m1 pins out of the set the MST connects. A route "to" an m1
+        pin ends on m4 above it (get_zindex puts every non-horizontal layer at the
+        vertical one), so it reaches nothing but counts as joined, and blocks
+        behind it stayed off the net. The m1 rails are reached through their m3/m4
+        power pins; an m1 pin without one is reported. They stay blockages.
+        """
+        pins = self.pins[pin_name]
+        low = [p for p in pins if getattr(p, "layer", None) == "m1"]
+        rest = [p for p in pins if getattr(p, "layer", None) != "m1"]
+        for p in low:
+            if not any(p.xoverlaps(q) and p.yoverlaps(q) for q in rest):
+                debug.warning("[supply] {}: m1 pin {} has no m3/m4 pin over it; not routed".format(pin_name, p))
+        self.pins[pin_name] = set(rest)
+        debug.info(1, "[supply] {}: dropped {} m1 pins from routing".format(pin_name, len(low)))
+
+    def inject_extra_pins(self):
+        """ Add the extra_supply_pins (pin_layout objects) to the pin set. """
+        for pin_name, pins in self.extra_supply_pins.items():
+            pin_set = self.pins.get(pin_name, set())
+            added = 0
+            for p in pins:
+                a, b = p.ll(), p.ur()
+                ll = vector(min(a.x, b.x), min(a.y, b.y))
+                ur = vector(max(a.x, b.x), max(a.y, b.y))
+                # Skip degenerate shapes (a mirror transform can invert corners)
+                if ll.x >= ur.x or ll.y >= ur.y:
+                    continue
+                new_pin = graph_shape(pin_name, [ll, ur], p.layer)
+                # Skip if already covered by an existing pin of the same net
+                if new_pin.core_contained_by_any(pin_set):
+                    continue
+                pin_set.add(new_pin)
+                added += 1
+            self.pins[pin_name] = pin_set
+            self.all_pins.update(pin_set)
+            debug.info(1, "[supply] injected {} extra {} collector pins; set size now {}".format(
+                added, pin_name, len(pin_set)))
 
     def add_side_pin(self, pin_name, side, num_vias=3, num_fake_pins=4):
         """ Add supply pin to one side of the layout. """
@@ -221,7 +385,16 @@ class supply_router(router):
                 # Skip if both pins are fake
                 if pins[i] in self.fake_pins and pins[j] in self.fake_pins:
                     continue
-                edges[i][j] = pins[i].distance(pins[j])
+                dist = pins[i].distance(pins[j])
+                if OPTS.tech_name == "ihp":
+                    layer_i = getattr(pins[i], "layer", "")
+                    layer_j = getattr(pins[j], "layer", "")
+                    # Prefer ring-to-m4 edges over m1-to-m3/m4 ones
+                    if layer_i != layer_j and ("m1" in (layer_i, layer_j)) and ("m4" in (layer_i, layer_j) or "m3" in (layer_i, layer_j)):
+                        dist *= 10.0
+                    if (pins[i] in self.fake_pins or pins[j] in self.fake_pins) and ("m4" in (layer_i, layer_j)):
+                        dist *= 0.1
+                edges[i][j] = dist
 
         pin_connected = [False] * pin_count
         pin_connected[0] = True

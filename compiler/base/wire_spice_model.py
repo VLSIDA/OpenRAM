@@ -17,9 +17,15 @@ class wire_spice_model():
 
     def cal_wire_c(self, wire_length, wire_width):
         from openram.tech import spice
+        from openram import OPTS
         # Convert the F/um^2 to fF/um^2 then multiple by width and length
-        # FIXME: shouldn't it be 1e15?
-        total_c = (spice["wire_unit_c"]*1e12) * wire_length * wire_width
+        # FIXME: shouldn't it be 1e15? (It is for IHP; the other technologies keep
+        # 1e12 so their golden results do not change.)
+        if OPTS.tech_name == "ihp":
+            c_scale = 1e15
+        else:
+            c_scale = 1e12
+        total_c = (spice["wire_unit_c"]*c_scale) * wire_length * wire_width
         wire_c = total_c / self.lump_num
         return wire_c
 

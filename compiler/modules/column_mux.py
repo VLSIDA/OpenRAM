@@ -7,6 +7,7 @@
 #
 from openram import debug
 from openram.base import vector
+from openram.base.utils import ceil
 from openram.sram_factory import factory
 from openram.tech import drc, layer
 from openram.tech import cell_properties as cell_props
@@ -96,6 +97,12 @@ class column_mux(pgate):
 
         bl_pos = vector(self.pin_pitch, 0)
         br_pos = vector(self.width - self.pin_pitch, 0)
+        if OPTS.tech_name == "ihp":
+            # Centre bl/br on the bitcell's bitlines (as the sense amp and write
+            # driver do): at the narrow IHP column a pitch-based br sits within
+            # M2 space of the pwell tap's via landing on the cell edge (M2.b).
+            bl_pos = vector(self.bitcell.get_pin(self.bitcell_bl).cx() - 0.5 * self.pin_width, 0)
+            br_pos = vector(self.bitcell.get_pin(self.bitcell_br).cx() - 0.5 * self.pin_width, 0)
 
         # bl and br
         self.add_layout_pin(text="bl",
@@ -176,6 +183,16 @@ class column_mux(pgate):
         self.add_via_stack_center(from_layer=nmos_lower_d_pin.layer,
                                   to_layer=self.col_mux_stack[2],
                                   offset=nmos_lower_d_pin.center())
+        if OPTS.tech_name == "ihp":
+            # The S/D contact M1 plus the via landing on it is below M1 min area
+            # (M1.d); extend it along the device's own S/D column, away from the
+            # bl/br M1 paths that enter the cell at the top and bottom (M1.b).
+            for pin, up in ((nmos_upper_s_pin, False), (nmos_lower_d_pin, True)):
+                height = max(pin.height(), ceil(drc("minarea_{}".format(pin.layer)) / pin.width()))
+                self.add_rect(layer=pin.layer,
+                              offset=pin.ll() if up else vector(pin.lx(), pin.uy() - height),
+                              width=pin.width(),
+                              height=height)
 
         # bl -> nmos_upper/D on metal1
         # bl_out -> nmos_upper/S on metal2

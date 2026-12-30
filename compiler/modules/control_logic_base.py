@@ -165,7 +165,7 @@ class control_logic_base(design):
         """ Add the input signal inverted tracks """
         height = self.control_logic_center.y - self.m2_pitch
         # DFF spacing plus the power routing
-        offset = vector(self.ctrl_dff_array.width + self.m4_pitch, 0)
+        offset = vector(self.ctrl_dff_array.width + self.m4_pitch + self.ihp_bus_clearance, 0)
 
         self.input_bus = self.create_vertical_bus("m2",
                                                   offset,
@@ -178,12 +178,16 @@ class control_logic_base(design):
         # and add the vdd/gnd pins
         self.row_end_inst = []
 
+        # IHP: the flop array's supply straps overhang its width and come within
+        # M2 space of the first bus track (M2.b); move the bus and the logic right.
+        self.ihp_bus_clearance = 0.17 if OPTS.tech_name == "ihp" else 0
+
         # Add the control flops on the left of the bus
         self.place_dffs()
 
         # All of the control logic is placed to the right of the DFFs and bus
         # as well as the power supply stripe
-        self.control_x_offset = self.ctrl_dff_array.width + self.internal_bus_width + self.m4_pitch
+        self.control_x_offset = self.ctrl_dff_array.width + self.internal_bus_width + self.m4_pitch + self.ihp_bus_clearance
 
         self.place_logic_rows()
 
@@ -201,6 +205,15 @@ class control_logic_base(design):
         if (self.port_type == "rw") or (self.port_type == "r"):
             self.width = max(self.delay_inst.rx(), self.width)
         self.width += self.m2_pitch
+        if OPTS.tech_name == "ihp":
+            # The flop array's supply collectors sit on its right edge and their via
+            # landings overhang it; the SRAM runs its clock spine one M2 pitch right of
+            # this width, so cover the array's real M2 extent (else the spine lands on
+            # the gnd collector: clk_buf shorted to gnd). The spine may be drawn as wide
+            # as a via (sram_1bank.route_clk).
+            dff_m2_rx = self.ctrl_dff_inst.lx() + self.ctrl_dff_array.find_highest_layer_coords("m2").x
+            spine_width = max(self.m2_width, self.m2_via.width, self.m2_via.height)
+            self.width = max(self.width, dff_m2_rx + self.m2_space + 0.5 * spine_width - self.m2_pitch)
 
     def place_delay(self, row):
         """ Place the delay chain """
@@ -332,6 +345,18 @@ class control_logic_base(design):
             dff_out_map = zip(["dout_bar_0"], ["cs"])
         self.connect_vertical_bus(dff_out_map, self.ctrl_dff_inst, self.input_bus, self.m2_stack[::-1])
 
+        # IHP: an unrouted flop output (the dff_out_map keys above are the routed
+        # ones) is a bare M2 pin below the min area (M2.d): give it a square pad.
+        if OPTS.tech_name == "ihp":
+            if self.port_type == "rw":
+                routed = {"dout_bar_0", "dout_bar_1", "dout_1"}
+            else:
+                routed = {"dout_bar_0"}
+            for pin_name in self.ctrl_dff_inst.mod.pins:
+                if pin_name.startswith("dout") and pin_name not in routed:
+                    pin = self.ctrl_dff_inst.get_pin(pin_name)
+                    self.add_min_area_rect_center(pin.layer, pin.center(), square=True)
+
         # Connect the clock rail to the other clock rail
         # by routing in the supply rail track to avoid channel conflicts
         in_pos = self.ctrl_dff_inst.get_pin("clk").uc()
@@ -388,6 +413,10 @@ class control_logic_base(design):
         gnd_pin_locs = []
 
         last_via = None
+        # IHP: skip a via one grid from an existing one on the same rail (Vn.a,
+        # see route_vertical_pins)
+        placed_vdd_ys = []
+        placed_gnd_ys = []
         for inst in self.row_end_inst:
             pins = inst.get_pins("vdd")
             for pin in pins:
@@ -395,10 +424,16 @@ class control_logic_base(design):
                     row_loc = pin.rc()
                     pin_loc = vector(max_row_x_loc, pin.rc().y)
                     vdd_pin_locs.append(pin_loc)
+                    if OPTS.tech_name == "ihp" and last_via is not None \
+                       and any(abs(pin_loc.y - py) < last_via.mod.second_layer_width
+                               for py in placed_vdd_ys):
+                        self.add_path(pin_layer, [row_loc, pin_loc])
+                        continue
                     last_via = self.add_via_stack_center(from_layer=pin_layer,
                                                          to_layer=supply_layer,
                                                          offset=pin_loc,
                                                          min_area=True)
+                    placed_vdd_ys.append(pin_loc.y)
                     self.add_path(pin_layer, [row_loc, pin_loc])
 
             pins = inst.get_pins("gnd")
@@ -407,10 +442,16 @@ class control_logic_base(design):
                     row_loc = pin.rc()
                     pin_loc = vector(min_row_x_loc, pin.rc().y)
                     gnd_pin_locs.append(pin_loc)
+                    if OPTS.tech_name == "ihp" and last_via is not None \
+                       and any(abs(pin_loc.y - py) < last_via.mod.second_layer_width
+                               for py in placed_gnd_ys):
+                        self.add_path(pin_layer, [row_loc, pin_loc])
+                        continue
                     last_via = self.add_via_stack_center(from_layer=pin_layer,
                                                          to_layer=supply_layer,
                                                          offset=pin_loc,
                                                          min_area=True)
+                    placed_gnd_ys.append(pin_loc.y)
                     self.add_path(pin_layer, [row_loc, pin_loc])
 
         if last_via:

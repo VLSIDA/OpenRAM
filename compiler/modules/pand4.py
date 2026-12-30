@@ -32,9 +32,11 @@ class pand4(pgate):
 
     def create_modules(self):
         # Shield the cap, but have at least a stage effort of 4
+        # IHP: the NAND gets its own taps. Without them its bulk nets only reach
+        # vdd/gnd through the driver's taps, so it fails hierarchical LVS on its own.
         self.nand = factory.create(module_type="pnand4",
                                    height=self.height,
-                                   add_wells=self.vertical)
+                                   add_wells=self.vertical or OPTS.tech_name == "ihp")
 
         # Add the well tap to the inverter because when stacked
         # vertically it is sometimes narrower

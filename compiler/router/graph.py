@@ -7,6 +7,7 @@ import heapq
 import numpy
 from copy import deepcopy
 from openram import debug
+from openram import OPTS
 from openram.base.vector import vector
 from openram.tech import drc
 from .bbox import bbox
@@ -114,6 +115,24 @@ class graph:
         wide = self.router.track_wire
         half_wide = self.router.half_wire
         spacing = snap(self.router.track_space + half_wide + drc["grid"])
+        # IHP supply routing: a node is blocked if the wire footprint around it, not
+        # only its centre, overlaps the other supply. Otherwise paths run through such
+        # nodes and the short guard drops them later.
+        opposite = None
+        if OPTS.tech_name == "ihp" and hasattr(self.router, "gnd_name"):
+            opposite = self.router.gnd_name if self.source.name == self.router.vdd_name \
+                else self.router.vdd_name
+        if opposite is not None:
+            footprint = graph_probe(vector(x - half_wide, y - half_wide),
+                                    vector(x + half_wide, y + half_wide),
+                                    self.router.get_lpp(z))
+            fll, fur = footprint.rect
+            for blockage in self.blockage_bbox_tree.iterate_shape(footprint):
+                if blockage.name != opposite or self.router.get_zindex(blockage.lpp) != z:
+                    continue
+                bll, bur = blockage.rect
+                if fll.x < bur.x and fur.x > bll.x and fll.y < bur.y and fur.y > bll.y:
+                    return True
         blocked = False
         for blockage in self.blockage_bbox_tree.iterate_point(p):
             ll, ur = blockage.rect
@@ -392,6 +411,15 @@ class graph:
 
     def remove_blocked_nodes(self):
         """ Remove graph nodes that are marked to be removed. """
+
+        # IHP: one pass instead of list.remove() per node (O(n^2) on large grids);
+        # same nodes, same order
+        if OPTS.tech_name == "ihp":
+            for node in self.nodes:
+                if node.remove:
+                    node.remove_all_neighbors()
+            self.nodes = [node for node in self.nodes if not node.remove]
+            return
 
         for i in range(len(self.nodes) - 1, -1, -1):
             node = self.nodes[i]

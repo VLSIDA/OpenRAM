@@ -1,0 +1,26 @@
+* sense amp: en -> dout delay and decision, bl = br + @DV@ (bitlines 2 kohm / 50 fF)
+.lib cornerMOSlv.lib @LIB@
+.include @INC@
+V1 vdd 0 1.2
+Ven en 0 PULSE(0 1.2 1n 50p 50p 3n 10n)
+Vbl bl 0 {1.15+@DV@}
+Vbr br 0 1.15
+Rb1 bl blc 2k
+Rb2 br brc 2k
+Cb1 blc 0 50f
+Cb2 brc 0 50f
+X1 blc brc dout en vdd 0 sense_amp
+C1 dout 0 10f
+.control
+let i = 0
+while i < @N@
+  reset
+  tran 5p 3.5n
+  meas tran vo FIND v(dout) AT=3.5n
+  meas tran td TRIG v(en) VAL=0.6 RISE=1 TARG v(dout) VAL=0.6 CROSS=1
+  meas tran iv AVG i(V1) FROM=2.5n TO=3.5n
+  echo RES $&vo $&td $&iv
+  let i = i + 1
+end
+.endc
+.end

@@ -54,6 +54,7 @@ s = fake_sram(name=OPTS.output_name,
 
 debug.check(os.path.exists(args[1]), "Spice netlist file {} not found.".format(args[1]))
 sp_file = args[1]
+s.read_size(sp_file)
 s.generate_pins()
 s.setup_multiport_constants()
 
@@ -69,7 +70,7 @@ start_time = datetime.datetime.now()
 from openram.characterizer import lib
 debug.print_raw("LIB: Characterizing... ")
 lib(out_dir=OPTS.output_path, sram=s, sp_file=sp_file, use_model=False)
-print_time("Characterization", datetime.datetime.now(), start_time)
+openram.print_time("Characterization", datetime.datetime.now(), start_time)
 
 # Output info about this run
 print("Output files are:\n{0}*.lib".format(OPTS.output_path))

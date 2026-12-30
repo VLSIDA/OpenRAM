@@ -259,30 +259,146 @@ class VlsiLayout:
             else:
                 self.processLabelPins((layerNumber, None))
 
+    # Cache of xyTree entries by transform path. An entry only
+    # depends on the chain of sref transforms from the root, so the same
+    # chain read again (the routers write and read the whole layout several
+    # times) gets the very same numbers without the numpy work. Entries are
+    # shared between layouts and must not be modified in place.
+    _xy_cache = {}
+    _xy_cache_limit = 4000000
+
+    @staticmethod
+    def _transform_matrices(rotateAngle, transFlags, coordinates):
+        """ The (rotate, scale, translate) matrices of traverseTheHierarchy. """
+        # set up the rotation matrix
+        if(rotateAngle == None or rotateAngle == ""):
+            angle = 0
+        else:
+            # MRG: Added negative to make CCW rotate 8/29/18
+            angle = math.radians(float(rotateAngle))
+        mRotate = np.array([[math.cos(angle), -math.sin(angle), 0.0],
+                            [math.sin(angle), math.cos(angle), 0.0],
+                            [0.0, 0.0, 1.0]])
+        # set up the translation matrix
+        translateX = float(coordinates[0])
+        translateY = float(coordinates[1])
+        mTranslate = np.array([[1.0, 0.0, translateX],
+                               [0.0, 1.0, translateY],
+                               [0.0, 0.0, 1.0]])
+        # set up the scale matrix (handles mirror X)
+        scaleX = 1.0
+        if (transFlags[0]):
+            scaleY = -1.0
+        else:
+            scaleY = 1.0
+        mScale = np.array([[scaleX, 0.0, 0.0],
+                           [0.0, scaleY, 0.0],
+                           [0.0, 0.0, 1.0]])
+        return (mRotate, mScale, mTranslate)
+
+    @staticmethod
+    def _xy_entry(transformPath):
+        """ The (origin, uVector, vVector) that addToXyTree computes. """
+        uVector = np.array([[1.0],[0.0],[0.0]]) #start with normal basis vectors
+        vVector = np.array([[0.0],[1.0],[0.0]])
+        origin = np.array([[0.0],[0.0],[1.0]]) #and an origin (Z component is 1.0 to indicate position instead of vector)
+        #make a copy of all the transforms and reverse it
+        reverseTransformPath = transformPath[:]
+        if len(reverseTransformPath) > 1:
+            reverseTransformPath.reverse()
+        #now go through each transform and apply them to our basis and origin in succession
+        for transform in reverseTransformPath:
+            origin = np.dot(transform[0], origin)  #rotate
+            uVector = np.dot(transform[0], uVector)  #rotate
+            vVector = np.dot(transform[0], vVector)  #rotate
+            origin = np.dot(transform[1], origin)  #scale
+            uVector = np.dot(transform[1], uVector)  #scale
+            vVector = np.dot(transform[1], vVector)  #scale
+            origin = np.dot(transform[2], origin)  #translate
+        return (origin, uVector, vVector)
+
+    _matrix_cache = {}
+
+    @classmethod
+    def _xy_entry_python(cls, params):
+        """
+        _xy_entry for a path without rotations, with Python floats. Without
+        rotation every matrix entry is 0, 1 or -1 (or a translation applied
+        to the constant 1), so each row of a product has at most two
+        non-zero terms: one rounding at most, the same whatever the order
+        of the sums (BLAS or not), and the same signed zeros. With a
+        rotation the sin/cos terms aren't exact, so return None and let
+        numpy do it as before.
+        """
+        matrices = []
+        cache = cls._matrix_cache
+        for p in params:
+            m = cache.get(p)
+            if m is None:
+                (rotateAngle, transFlags, coordinates) = p
+                if not (rotateAngle == None or rotateAngle == "" or float(rotateAngle) == 0.0):
+                    return None
+                m = tuple(tuple(tuple(float(x) for x in row) for row in mat.tolist())
+                          for mat in cls._transform_matrices(*p))
+                if len(cache) > 100000:
+                    cache.clear()
+                cache[p] = m
+            matrices.append(m)
+
+        def dot(a, b):
+            return ((a[0][0] * b[0] + a[0][1] * b[1]) + a[0][2] * b[2],
+                    (a[1][0] * b[0] + a[1][1] * b[1]) + a[1][2] * b[2],
+                    (a[2][0] * b[0] + a[2][1] * b[1]) + a[2][2] * b[2])
+
+        u = (1.0, 0.0, 0.0)
+        v = (0.0, 1.0, 0.0)
+        o = (0.0, 0.0, 1.0)
+        for (mRotate, mScale, mTranslate) in reversed(matrices):
+            o = dot(mRotate, o)
+            u = dot(mRotate, u)
+            v = dot(mRotate, v)
+            o = dot(mScale, o)
+            u = dot(mScale, u)
+            v = dot(mScale, v)
+            o = dot(mTranslate, o)
+        return (np.array([[o[0]], [o[1]], [o[2]]]),
+                np.array([[u[0]], [u[1]], [u[2]]]),
+                np.array([[v[0]], [v[1]], [v[2]]]))
+
     def populateCoordinateMap(self):
-        def addToXyTree(startingStructureName = None,transformPath = None):
-            uVector = np.array([[1.0],[0.0],[0.0]]) #start with normal basis vectors
-            vVector = np.array([[0.0],[1.0],[0.0]])
-            origin = np.array([[0.0],[0.0],[1.0]]) #and an origin (Z component is 1.0 to indicate position instead of vector)
-            #make a copy of all the transforms and reverse it
-            reverseTransformPath = transformPath[:]
-            if len(reverseTransformPath) > 1:
-                reverseTransformPath.reverse()
-            #now go through each transform and apply them to our basis and origin in succession
-            for transform in reverseTransformPath:
-                origin = np.dot(transform[0], origin)  #rotate
-                uVector = np.dot(transform[0], uVector)  #rotate
-                vVector = np.dot(transform[0], vVector)  #rotate
-                origin = np.dot(transform[1], origin)  #scale
-                uVector = np.dot(transform[1], uVector)  #scale
-                vVector = np.dot(transform[1], vVector)  #scale
-                origin = np.dot(transform[2], origin)  #translate
-                #we don't need to do a translation on the basis vectors
-                #uVector = transform[2] * uVector  #translate
-                #vVector = transform[2] * vVector  #translate
-            #populate the xyTree with each structureName and coordinate space
-            self.xyTree.append((startingStructureName,origin,uVector,vVector))
-        self.traverseTheHierarchy(delegateFunction = addToXyTree)
+        """
+        Append (structureName, origin, uVector, vVector) to xyTree for every
+        structure instance, in the order (and with the values) of
+        traverseTheHierarchy with the original addToXyTree delegate.
+        """
+        cache = VlsiLayout._xy_cache
+        if len(cache) > VlsiLayout._xy_cache_limit:
+            cache.clear()
+        structures = self.structures
+        xyTree = self.xyTree
+        params = []
+
+        def visit(name, rotateAngle, transFlags, coordinates, key):
+            param = (rotateAngle, tuple(transFlags), tuple(coordinates))
+            params.append(param)
+            key = key + (param,)
+            entry = cache.get(key)
+            if entry is None:
+                entry = self._xy_entry_python(params)
+                if entry is None:
+                    entry = self._xy_entry([self._transform_matrices(*p) for p in params])
+                cache[key] = entry
+            xyTree.append((name, entry[0], entry[1], entry[2]))
+            try:
+                srefs = structures[name].srefs
+            except KeyError:
+                debug.error("Could not find structure {} in GDS file.".format(name),-1)
+            for sref in srefs:
+                visit(sref.sName, sref.rotateAngle, sref.transFlags, sref.coordinates,
+                      key + (sref.sName,))
+            params.pop()
+
+        visit(self.rootStructureName, 0, [0, 0, 0], (0, 0), ())
 
     def microns(self, userUnits):
         """Utility function to convert user units to microns"""
@@ -668,9 +784,47 @@ class VlsiLayout:
     def measureBoundary(self, startStructure):
         self.rootStructureName = self.padText(startStructure)
         self.populateCoordinateMap()
-        cellBoundary = [None, None, None, None]
-        for TreeUnit in self.xyTree:
-            cellBoundary = self.measureSizeInStructure(TreeUnit, cellBoundary)
+        # Same sequence of transforms and updateBoundary steps as calling
+        # measureSizeInStructure for every TreeUnit, with Python floats
+        # instead of numpy scalars (the same IEEE operations, so the same
+        # values) and wrapped back into 1-element arrays at the end.
+        cb = [None, None, None, None]
+        structures = self.structures
+        for (structureName, structureOrigin,
+             structureuVector, structurevVector) in self.xyTree:
+            boundaries = structures[str(structureName)].boundaries
+            if not boundaries:
+                continue
+            u0 = structureuVector[0][0].item()
+            u1 = structureuVector[1][0].item()
+            v0 = structurevVector[0][0].item()
+            v1 = structurevVector[1][0].item()
+            ox = structureOrigin[0][0].item()
+            oy = structureOrigin[1][0].item()
+            for boundary in boundaries:
+                (lbx, lby) = boundary.coordinates[0]
+                (rtx, rty) = boundary.coordinates[2]
+                x1 = lbx * u0 + lby * v0
+                y1 = lbx * u1 + lby * v1
+                x2 = rtx * u0 + rty * v0
+                y2 = rtx * u1 + rty * v1
+                left = min(x1, x2) + ox
+                bottom = min(y1, y2) + oy
+                right = max(x1, x2) + ox
+                top = max(y1, y2) + oy
+                # updateBoundary
+                if not (cb[0] and cb[1] and cb[2] and cb[3]):
+                    cb = [left, bottom, right, top]
+                else:
+                    if cb[0] > left:
+                        cb[0] = left
+                    if cb[1] > bottom:
+                        cb[1] = bottom
+                    if cb[2] < right:
+                        cb[2] = right
+                    if cb[3] < top:
+                        cb[3] = top
+        cellBoundary = [np.array([x]) if x is not None else None for x in cb]
         return [[self.units[0]*cellBoundary[0],
                  self.units[0]*cellBoundary[1]],
                 [self.units[0]*cellBoundary[2],
@@ -765,6 +919,7 @@ class VlsiLayout:
         # Get all of the shapes on the layer at all levels
         # and transform them to the current level
         shapes = self.getAllShapes(lpp)
+        shapes_array = None
 
         for label in labels:
             label_coordinate = label.coordinates[0]
@@ -788,9 +943,15 @@ class VlsiLayout:
 
             except:
                 pass
-            for boundary in shapes:
-                if self.labelInRectangle(user_coordinate, boundary):
-                    pin_shapes.append((lpp, boundary))
+            # labelInRectangle for every shape, with numpy (same comparisons)
+            if shapes_array is None or shapes_array[0] is not shapes:
+                rects = np.array([boundary[0:4] for boundary in shapes], dtype=float).reshape(-1, 4)
+                shapes_array = (shapes, rects)
+            rects = shapes_array[1]
+            (cx, cy) = user_coordinate
+            inside = (cx >= rects[:, 0]) & (cx <= rects[:, 2]) & (cy >= rects[:, 1]) & (cy <= rects[:, 3])
+            for k in np.nonzero(inside)[0].tolist():
+                pin_shapes.append((lpp, shapes[k]))
 
             try:
                 self.pins[label_text]
@@ -823,9 +984,13 @@ class VlsiLayout:
         units for polygons.
         """
         boundaries = set()
+        # Same shapes, in the same order, as getShapesInStructure for every
+        # TreeUnit, but only looking at the boundaries on the layer
+        layer_index = self._boundaries_by_layer()
         for TreeUnit in self.xyTree:
-            # print(TreeUnit[0])
-            boundaries.update(self.getShapesInStructure(lpp, TreeUnit))
+            candidates = layer_index.get(str(TreeUnit[0]), {}).get(lpp[0])
+            if candidates:
+                boundaries.update(self._shapes_in_structure(lpp, TreeUnit, candidates))
 
         # Convert to user units
         user_boundaries = []
@@ -835,6 +1000,65 @@ class VlsiLayout:
                 boundaries_list.append(boundary[i]*self.units[0])
             user_boundaries.append(boundaries_list)
         return user_boundaries
+
+    def _boundaries_by_layer(self):
+        """
+        structure name -> drawing layer -> boundaries (in order). Rebuilt
+        when the structures change (by count of structures and boundaries).
+        """
+        stamp = (len(self.structures),
+                 sum(len(st.boundaries) for st in self.structures.values()))
+        cached = getattr(self, "_layer_index_cache", None)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        index = {}
+        for name, structure in self.structures.items():
+            by_layer = {}
+            for boundary in structure.boundaries:
+                by_layer.setdefault(boundary.drawingLayer, []).append(boundary)
+            index[str(name)] = by_layer
+        self._layer_index_cache = (stamp, index)
+        return index
+
+    def _shapes_in_structure(self, lpp, structure, candidates):
+        """
+        getShapesInStructure restricted to `candidates` (the structure's
+        boundaries on lpp's drawing layer), computed with Python floats:
+        the same IEEE operations, so the same values (returned as numpy
+        float64 like the original).
+        """
+        (structureName, structureOrigin,
+         structureuVector, structurevVector) = structure
+        u0 = structureuVector[0][0].item()
+        u1 = structureuVector[1][0].item()
+        v0 = structurevVector[0][0].item()
+        v1 = structurevVector[1][0].item()
+        ox = structureOrigin[0].item()
+        oy = structureOrigin[1].item()
+        f64 = np.float64
+        boundaries = []
+        for boundary in candidates:
+            if not sameLPP((boundary.drawingLayer, boundary.purposeLayer), lpp):
+                continue
+            coordinates = boundary.coordinates
+            if len(coordinates) != 5:
+                polygon = []
+                for (cx, cy) in coordinates:
+                    polygon.append(f64((cx * u0 + cy * v0) + ox))
+                    polygon.append(f64((cx * u1 + cy * v1) + oy))
+                boundaries.append(tuple(polygon))
+            else:
+                (lbx, lby) = coordinates[0]
+                (rtx, rty) = coordinates[2]
+                x1 = lbx * u0 + lby * v0
+                y1 = lbx * u1 + lby * v1
+                x2 = rtx * u0 + rty * v0
+                y2 = rtx * u1 + rty * v1
+                boundaries.append((f64(min(x1, x2) + ox),
+                                   f64(min(y1, y2) + oy),
+                                   f64(max(x1, x2) + ox),
+                                   f64(max(y1, y2) + oy)))
+        return boundaries
 
     def getShapesInStructure(self, lpp, structure):
         """
